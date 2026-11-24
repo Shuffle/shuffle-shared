@@ -880,20 +880,30 @@ func HandleSingulWorkflowEnablement(ctx context.Context, workflow Workflow, user
 
 func resolveRoutingDatastoreCategory(actionType string, categoryAction CategoryAction) string {
 	baselineCategories := map[string]string{
-		"incidents":      "shuffle-security_incidents",
-		"incident":       "shuffle-security_incidents",
-		"vulns":          "shuffle-security_vulns",
-		"vuln":           "shuffle-security_vulns",
+		"incidents":       "shuffle-security_incidents",
+		"incident":        "shuffle-security_incidents",
+		"cases":           "shuffle-security_incidents",
+		"case":            "shuffle-security_incidents",
+		"case_management": "shuffle-security_incidents",
+		"vulns":           "shuffle-security_vulns",
+		"vuln":            "shuffle-security_vulns",
 		"vulnerabilities": "shuffle-security_vulns",
-		"vulnerability":  "shuffle-security_vulns",
-		"infrastructure": "shuffle-security_infrastructure",
-		"assets":         "shuffle-security_assets",
-		"asset":          "shuffle-security_assets",
-		"packages":       "shuffle-security_packages",
-		"package":        "shuffle-security_packages",
-		"software":       "shuffle-security_software",
-		"users":          "shuffle-security_users",
-		"user":           "shuffle-security_users",
+		"vulnerability":   "shuffle-security_vulns",
+		"infrastructure":  "shuffle-security_infrastructure",
+		"infra":           "shuffle-security_infrastructure",
+		"assets":          "shuffle-security_assets",
+		"asset":           "shuffle-security_assets",
+		"hosts":           "shuffle-security_assets",
+		"endpoints":       "shuffle-security_assets",
+		"packages":        "shuffle-security_packages",
+		"package":         "shuffle-security_packages",
+		"dependencies":    "shuffle-security_packages",
+		"software":        "shuffle-security_software",
+		"apps":            "shuffle-security_software",
+		"applications":    "shuffle-security_software",
+		"users":           "shuffle-security_users",
+		"user":            "shuffle-security_users",
+		"identities":      "shuffle-security_users",
 	}
 
 	rawCat := strings.TrimSpace(categoryAction.Category)
@@ -6400,18 +6410,28 @@ _PCT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
 BASELINE_CATEGORIES = {
     "incidents": "shuffle-security_incidents",
     "incident": "shuffle-security_incidents",
+    "cases": "shuffle-security_incidents",
+    "case": "shuffle-security_incidents",
+    "case_management": "shuffle-security_incidents",
     "vulns": "shuffle-security_vulns",
     "vuln": "shuffle-security_vulns",
     "vulnerabilities": "shuffle-security_vulns",
     "vulnerability": "shuffle-security_vulns",
     "infrastructure": "shuffle-security_infrastructure",
+    "infra": "shuffle-security_infrastructure",
     "assets": "shuffle-security_assets",
     "asset": "shuffle-security_assets",
+    "hosts": "shuffle-security_assets",
+    "endpoints": "shuffle-security_assets",
     "packages": "shuffle-security_packages",
     "package": "shuffle-security_packages",
+    "dependencies": "shuffle-security_packages",
     "software": "shuffle-security_software",
+    "apps": "shuffle-security_software",
+    "applications": "shuffle-security_software",
     "users": "shuffle-security_users",
     "user": "shuffle-security_users",
+    "identities": "shuffle-security_users",
 }
 
 OBSERVABLE_TYPE_ALIASES = {
@@ -7215,9 +7235,11 @@ def evaluate_condition_detailed(ctx: dict, condition: dict) -> dict:
     raw = _resolve_field(ctx, field)
     raw_strings = _as_string_array(raw)
     expanded_strings = _with_all_decodes(raw_strings)
-    haystacks = [s.lower() for s in expanded_strings]
 
     needle_str = "" if value is None else str(value)
+    if "demo:" not in needle_str.lower():
+        expanded_strings = [re.sub(r"^demo:\s+", "", s, flags=re.IGNORECASE) for s in expanded_strings]
+    haystacks = [s.lower() for s in expanded_strings]
     needle_variants = [s.lower() for s in _with_all_decodes([needle_str])] if needle_str else [""]
     needle = needle_str.lower()
 
@@ -7292,13 +7314,30 @@ def _is_group(n) -> bool:
     return any(isinstance(n.get(k), list) for k in ("children", "conditions", "rules", "groups"))
 
 
+def _is_configured_condition(n: dict) -> bool:
+    if not isinstance(n, dict):
+        return False
+    raw_op = n.get("op") or n.get("operator") or "contains"
+    op = _normalize_operator(raw_op)
+    if op in ("exists", "not_exists"):
+        return bool(str(n.get("field") or n.get("key") or "").strip())
+    val = n.get("value")
+    if val is None:
+        return False
+    if isinstance(val, str) and val.strip() == "":
+        return False
+    return True
+
+
 def _is_leaf(n) -> bool:
     if not isinstance(n, dict) or _is_group(n):
         return False
     kind = str(n.get("kind") or n.get("type") or "").lower()
     if kind == "condition":
-        return True
-    return bool(n.get("field") or n.get("key") or n.get("op") or n.get("operator"))
+        return _is_configured_condition(n)
+    if not (n.get("field") or n.get("key") or n.get("op") or n.get("operator")):
+        return False
+    return _is_configured_condition(n)
 
 
 def _is_and_group(node: dict) -> bool:
@@ -7461,12 +7500,13 @@ def inspect_and_evaluate_rules(ctx: dict, rules, target_category: str = "__TARGE
                 else:
                     reason = f"Did not match condition tree ({len(failed_conditions)} of {len(evaluated_conditions)} condition(s) failed)"
         else:
-            conds = rule.get("conditions") or []
+            raw_conds = rule.get("conditions") or []
+            conds = [c for c in raw_conds if _is_leaf(c) or (_is_group(c) and len(_collect_leaves(c)) > 0)]
             if not conds:
                 rule_matched = False
                 reason = "Rule has no conditions configured"
             else:
-                groups = _build_groups(rule)
+                groups = _build_groups({"conditions": conds, "matchMode": rule.get("matchMode"), "op": rule.get("op")})
                 all_passed = True
                 for g in groups:
                     group_matched_any = False
@@ -7666,6 +7706,14 @@ datastore_meta = {}
 if isinstance(cur_exec, dict):
     if isinstance(cur_exec.get("shuffle_datastore"), dict):
         datastore_meta = cur_exec.pop("shuffle_datastore", {})
+    if isinstance(cur_exec.get("value"), dict) and ("key" in cur_exec or "category" in cur_exec or "routing_validation" in cur_exec):
+        if not datastore_meta.get("key") and cur_exec.get("key"):
+            datastore_meta["key"] = cur_exec.get("key")
+        if not datastore_meta.get("category") and cur_exec.get("category"):
+            datastore_meta["category"] = cur_exec.get("category")
+        if not datastore_meta.get("org_id") and cur_exec.get("org_id"):
+            datastore_meta["org_id"] = cur_exec.get("org_id")
+        cur_exec = cur_exec["value"]
     for wrapper_key in ("incident", "vulnerability", "vuln", "asset", "infrastructure", "package", "software", "user", "entity", "item"):
         if wrapper_key in cur_exec and isinstance(cur_exec[wrapper_key], dict) and len(cur_exec) == 1:
             cur_exec = cur_exec[wrapper_key]
@@ -7820,18 +7868,28 @@ import time
 BASELINE_CATEGORIES = {
     "incidents": "shuffle-security_incidents",
     "incident": "shuffle-security_incidents",
+    "cases": "shuffle-security_incidents",
+    "case": "shuffle-security_incidents",
+    "case_management": "shuffle-security_incidents",
     "vulns": "shuffle-security_vulns",
     "vuln": "shuffle-security_vulns",
     "vulnerabilities": "shuffle-security_vulns",
     "vulnerability": "shuffle-security_vulns",
     "infrastructure": "shuffle-security_infrastructure",
+    "infra": "shuffle-security_infrastructure",
     "assets": "shuffle-security_assets",
     "asset": "shuffle-security_assets",
+    "hosts": "shuffle-security_assets",
+    "endpoints": "shuffle-security_assets",
     "packages": "shuffle-security_packages",
     "package": "shuffle-security_packages",
+    "dependencies": "shuffle-security_packages",
     "software": "shuffle-security_software",
+    "apps": "shuffle-security_software",
+    "applications": "shuffle-security_software",
     "users": "shuffle-security_users",
     "user": "shuffle-security_users",
+    "identities": "shuffle-security_users",
 }
 
 
@@ -8073,6 +8131,14 @@ datastore_meta = {}
 if isinstance(cur_exec, dict):
     if isinstance(cur_exec.get("shuffle_datastore"), dict):
         datastore_meta = cur_exec.pop("shuffle_datastore", {})
+    if isinstance(cur_exec.get("value"), dict) and ("key" in cur_exec or "category" in cur_exec or "routing_validation" in cur_exec):
+        if not datastore_meta.get("key") and cur_exec.get("key"):
+            datastore_meta["key"] = cur_exec.get("key")
+        if not datastore_meta.get("category") and cur_exec.get("category"):
+            datastore_meta["category"] = cur_exec.get("category")
+        if not datastore_meta.get("org_id") and cur_exec.get("org_id"):
+            datastore_meta["org_id"] = cur_exec.get("org_id")
+        cur_exec = cur_exec["value"]
     for wrapper_key in ("incident", "vulnerability", "vuln", "asset", "infrastructure", "package", "software", "user", "entity", "item"):
         if wrapper_key in cur_exec and isinstance(cur_exec[wrapper_key], dict) and len(cur_exec) == 1:
             cur_exec = cur_exec[wrapper_key]
@@ -8293,7 +8359,10 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
         elif atype == "add_comment":
             txt = str(action.get("value") or "").strip()
             if txt:
-                cur_act = cur_exec.setdefault("activity", [])
+                cur_act = cur_exec.get("activity")
+                if not isinstance(cur_act, list):
+                    cur_act = []
+                    cur_exec["activity"] = cur_act
                 already = any(it.get("type") == "comment" and it.get("content", "").strip() == txt for it in cur_act if isinstance(it, dict))
                 if not already:
                     cur_act.append({
@@ -8314,10 +8383,50 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                 else:
                     rule_reports[rk]["did"].append("comment already present (no change)")
 
-        elif atype == "set_field":
-            field = str(action.get("field") or "").strip()
-            if field:
-                val = parse_action_value(action.get("value"))
+        elif atype in ("set_field", "update_field", "set"):
+            raw_field = str(action.get("field") or action.get("key") or action.get("path") or action.get("target_field") or "").strip()
+            if raw_field:
+                field = re.sub(r"^[$]\.?exec\.?", "", raw_field, flags=re.IGNORECASE)
+                field = re.sub(r"^[$]\.?", "", field).lstrip(".").strip()
+                first_part = _split_path(field)[0].lower() if _split_path(field) else ""
+                if first_part in ("incident", "vulnerability", "vuln", "asset", "infrastructure", "package", "software", "user", "entity", "item") and "." in field and first_part not in cur_exec:
+                    field = field.split(".", 1)[1].strip()
+
+                def _resolve_dynamic_ref(ref_path):
+                    p = re.sub(r"^[$]\.?exec\.?", "", str(ref_path or "").strip(), flags=re.IGNORECASE)
+                    p = re.sub(r"^[$]\.?", "", p).lstrip(".").strip()
+                    if not p:
+                        return None
+                    v = get_deep(cur_exec, p)
+                    if v is None and isinstance(cur_exec.get("rawOCSF"), dict):
+                        v = get_deep(cur_exec.get("rawOCSF"), p)
+                    if v is None and isinstance(cur_exec.get("customFields"), dict):
+                        v = get_deep(cur_exec.get("customFields"), p)
+                    return v
+
+                raw_action_val = action.get("value")
+                if isinstance(raw_action_val, str):
+                    s_val = raw_action_val.strip()
+                    m_single = re.match(r"^\{\{\s*([^}]+?)\s*\}\}$", s_val)
+                    if m_single:
+                        resolved_ref = _resolve_dynamic_ref(m_single.group(1))
+                        if resolved_ref is not None:
+                            raw_action_val = resolved_ref
+                    elif re.match(r"^([$]\.?exec\.|[$]\.|\.)[A-Za-z0-9_.\[\]'\"]+$", s_val, flags=re.IGNORECASE):
+                        resolved_ref = _resolve_dynamic_ref(s_val)
+                        if resolved_ref is not None:
+                            raw_action_val = resolved_ref
+                    elif "{{" in raw_action_val and "}}" in raw_action_val:
+                        def _interp_match(m):
+                            rv = _resolve_dynamic_ref(m.group(1))
+                            if rv is None:
+                                return ""
+                            if isinstance(rv, (dict, list)):
+                                return json.dumps(rv)
+                            return str(rv)
+                        raw_action_val = re.sub(r"\{\{\s*([^}]+?)\s*\}\}", _interp_match, raw_action_val)
+
+                val = parse_action_value(raw_action_val)
                 canonical = field[len("rawOCSF."):] if field.startswith("rawOCSF.") else field
                 if canonical == "title":
                     prev_val = cur_exec.get("title")
@@ -8396,19 +8505,13 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                     else:
                         prev_val = get_deep(cur_exec, field)
                         set_deep(cur_exec, field, val)
-                        cf = cur_exec.setdefault("customFields", {})
-                        cf[field] = val
                         target_field = field
                     new_val = val
                 else:
-                    cf = cur_exec.setdefault("customFields", {})
-                    clean_k = re.sub(r"^(customFields\.|custom_fields\.)", "", field)
-                    prev_val = cf.get(clean_k) if clean_k in cf else cur_exec.get(clean_k)
+                    prev_val = cur_exec.get(field)
                     new_val = val
-                    cf[clean_k] = val
-                    if clean_k in cur_exec:
-                        cur_exec[clean_k] = val
-                    target_field = f"customFields.{clean_k}"
+                    cur_exec[field] = val
+                    target_field = field
 
                 if prev_val != new_val:
                     changed = True
@@ -8425,7 +8528,10 @@ now_status = str(cur_exec.get("status") or "").lower()
 if prev_status not in resolving and now_status in resolving:
     status_lbl = "Resolved" if now_status == "resolved" else "Closed"
     note = f"{status_lbl} automatically by routing rule."
-    cur_act = cur_exec.setdefault("activity", [])
+    cur_act = cur_exec.get("activity")
+    if not isinstance(cur_act, list):
+        cur_act = []
+        cur_exec["activity"] = cur_act
     cur_act.append({
         "id": f"routing-autoresolve-{now_ms}-{len(cur_act)}",
         "type": "comment",
@@ -8439,11 +8545,13 @@ if prev_status not in resolving and now_status in resolving:
     changed = True
     what_happened.append(f"Added auto-{now_status} activity note")
 
-# ── PHASE 2: Apply forwarding / move / agent actions in priority order ─────
+# ── PHASE 2: Apply forwarding / move / agent / notification actions in priority order ─────
 move_to_org = False
 target_org_id = ""
 target_region = ""
 target_region_url = ""
+notifications_sent = []
+scripts_run = []
 
 SHUFFLE_CANONICAL_REGIONS = {
     "uk": "uk",
@@ -8602,7 +8710,10 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
         elif atype == "run_agent":
             prompt = str(action.get("value") or "").strip()
             if prompt:
-                cur_act = cur_exec.setdefault("activity", [])
+                cur_act = cur_exec.get("activity")
+                if not isinstance(cur_act, list):
+                    cur_act = []
+                    cur_exec["activity"] = cur_act
                 content = f"@AIAgent {prompt}"
                 already = any(it.get("type") == "comment" and it.get("content", "").strip().startswith(f"@AIAgent {prompt}") for it in cur_act if isinstance(it, dict))
                 if not already:
@@ -8614,7 +8725,7 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                         "content": content,
                         "details": {"source": "incident_routing_rule", "rule": rule_name, "run_agent": True},
                         "attachments": [],
-                        "ai_handled": True,
+                        "ai_handled": False,
                     })
                     changed = True
                     record_field_change("agent_prompt", "none", prompt, rule_name)
@@ -8623,6 +8734,226 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                     what_happened.append(f"[{rule_name}] {msg}")
                 else:
                     rule_reports[rk]["did"].append("@AIAgent prompt already queued (no change)")
+
+        elif atype in ("notify_device", "notify_devices", "send_notification", "send_device_notification", "device_notification", "page_device", "pager"):
+            def _split_list(v):
+                if v is None:
+                    return []
+                if isinstance(v, list):
+                    return [str(x).strip() for x in v if str(x).strip()]
+                s = str(v).strip()
+                if not s:
+                    return []
+                if s.startswith("[") and s.endswith("]"):
+                    try:
+                        parsed = json.loads(s)
+                        if isinstance(parsed, list):
+                            return [str(x).strip() for x in parsed if str(x).strip()]
+                    except Exception:
+                        pass
+                return [p.strip() for p in re.split(r"[,;\n]+", s) if p.strip()]
+
+            cfg = dict(action)
+            raw_val = action.get("value")
+            if isinstance(raw_val, str) and raw_val.strip().startswith("{") and raw_val.strip().endswith("}"):
+                try:
+                    parsed_val = json.loads(raw_val.strip())
+                    if isinstance(parsed_val, dict):
+                        for k, v in parsed_val.items():
+                            cfg.setdefault(k, v)
+                except Exception:
+                    pass
+            elif isinstance(raw_val, dict):
+                for k, v in raw_val.items():
+                    cfg.setdefault(k, v)
+
+            target_tokens = _split_list(
+                cfg.get("target_tokens")
+                or cfg.get("targetTokens")
+                or cfg.get("device_tokens")
+                or cfg.get("deviceTokens")
+                or cfg.get("devices")
+                or cfg.get("tokens")
+                or cfg.get("target_token")
+                or cfg.get("targetToken")
+            )
+            target_user_ids = _split_list(
+                cfg.get("user_ids")
+                or cfg.get("userIds")
+                or cfg.get("user_id")
+                or cfg.get("userId")
+                or cfg.get("users")
+            )
+
+            notif_type = str(cfg.get("notification_type") or cfg.get("notificationType") or "critical").strip().lower()
+            if notif_type not in ("critical", "agent_request", "general"):
+                notif_type = "critical"
+
+            entity_title = str(cur_exec.get("title") or cur_exec.get("name") or cur_exec.get("cve") or item_key or "Routing Rule Alert").strip()
+            notif_title = str(cfg.get("title") or f"[{rule_name}] {entity_title}").strip()
+            val_msg = raw_val.strip() if isinstance(raw_val, str) and not raw_val.strip().startswith("{") else ""
+            notif_body = str(
+                cfg.get("body")
+                or cfg.get("message")
+                or val_msg
+                or cur_exec.get("description")
+                or cur_exec.get("message")
+                or f"Matched routing rule: {rule_name}"
+            ).strip()
+
+            base_url = ""
+            auth_token = ""
+            exec_id = ""
+            if "self" in locals() or "self" in globals():
+                base_url = str(getattr(self, "url", "") or getattr(self, "base_url", "") or "").strip().rstrip("/")
+                auth_token = str(getattr(self, "authorization", "") or "").strip()
+                exec_id = str(getattr(self, "current_execution_id", "") or "").strip()
+            if not base_url:
+                base_url = str(os.environ.get("BASE_URL") or os.environ.get("SHUFFLE_BACKEND_URL") or "").strip().rstrip("/")
+            if not auth_token:
+                auth_token = str(os.environ.get("AUTHORIZATION") or "").strip()
+            if not exec_id:
+                exec_id = str(os.environ.get("EXECUTIONID") or "").strip()
+
+            if not base_url:
+                msg = "device notification skipped: missing Shuffle backend URL"
+                rule_reports[rk]["did"].append(msg)
+                what_happened.append(f"[{rule_name}] {msg}")
+            elif not target_tokens and not target_user_ids:
+                msg = "device notification skipped: no target_tokens or user_ids configured"
+                rule_reports[rk]["did"].append(msg)
+                what_happened.append(f"[{rule_name}] {msg}")
+            else:
+                pager_url = f"{base_url}/api/v1/functions/pager"
+                req_headers = {"Content-Type": "application/json"}
+                if auth_token:
+                    req_headers["Authorization"] = f"Bearer {auth_token}"
+
+                dispatches = []
+                if target_tokens and not target_user_ids:
+                    dispatches.append({"target_tokens": target_tokens})
+                elif target_user_ids and not target_tokens:
+                    for uid in target_user_ids:
+                        dispatches.append({"user_id": uid})
+                else:
+                    for uid in target_user_ids:
+                        dispatches.append({"user_id": uid, "target_tokens": target_tokens})
+
+                for target_spec in dispatches:
+                    payload = {
+                        "type": notif_type,
+                        "title": notif_title,
+                        "body": notif_body,
+                        "description": str(cur_exec.get("description") or cur_exec.get("message") or notif_body),
+                        "source": "routing_rule",
+                        "origin": "pager",
+                        "severity": str(cur_exec.get("severity") or "").lower(),
+                        "incident_id": str(item_key or ""),
+                        "org_id": str(source_org_id or ""),
+                        "execution_id": exec_id,
+                    }
+                    payload.update(target_spec)
+                    try:
+                        import requests as _req
+                        resp = _req.post(pager_url, headers=req_headers, json=payload, timeout=15, verify=False)
+                        resp_data = {}
+                        try:
+                            resp_data = resp.json()
+                        except Exception:
+                            resp_data = {"raw": resp.text}
+                        ok = 200 <= resp.status_code < 300 and resp_data.get("success", True)
+                        notifications_sent.append({
+                            "rule_id": rule_id,
+                            "rule_name": rule_name,
+                            "success": bool(ok),
+                            "status_code": resp.status_code,
+                            "target": target_spec,
+                            "response": resp_data,
+                        })
+                        if ok:
+                            cnt = resp_data.get("dispatched_to", len(target_spec.get("target_tokens") or [1]))
+                            msg = f"sent {notif_type} device notification to {cnt} device(s)"
+                        else:
+                            err_txt = resp_data.get("error") or resp_data.get("raw") or f"HTTP {resp.status_code}"
+                            msg = f"device notification failed ({err_txt})"
+                        rule_reports[rk]["did"].append(msg)
+                        what_happened.append(f"[{rule_name}] {msg}")
+                    except Exception as e:
+                        notifications_sent.append({
+                            "rule_id": rule_id,
+                            "rule_name": rule_name,
+                            "success": False,
+                            "target": target_spec,
+                            "error": str(e),
+                        })
+                        msg = f"device notification error: {str(e)}"
+                        rule_reports[rk]["did"].append(msg)
+                        what_happened.append(f"[{rule_name}] {msg}")
+
+        elif atype in ("run_script", "run_python", "execute_python", "custom_script", "python_script"):
+            user_code = str(action.get("code") or action.get("script") or action.get("value") or "").strip()
+            file_id = str(action.get("file_id") or action.get("fileId") or "").strip()
+            if not user_code and file_id:
+                code_to_run = file_id
+            elif user_code:
+                import base64 as _b64
+                _ctx_b64 = _b64.b64encode(json.dumps({
+                    "entity": cur_exec,
+                    "key": item_key,
+                    "category": item_cat,
+                    "org_id": source_org_id,
+                    "rule": {"id": rule_id, "name": rule_name, "priority": rule_priority},
+                }).encode("utf-8")).decode("ascii")
+                code_to_run = (
+                    "# \\${skip_liquid}\\$\n"
+                    "import base64, json\n"
+                    f"_routing_ctx = json.loads(base64.b64decode('{_ctx_b64}').decode('utf-8'))\n"
+                    "entity = _routing_ctx['entity']\n"
+                    "item_key = _routing_ctx['key']\n"
+                    "item_cat = _routing_ctx['category']\n"
+                    "org_id = _routing_ctx['org_id']\n"
+                    "rule = _routing_ctx['rule']\n"
+                    + user_code
+                )
+            else:
+                code_to_run = ""
+
+            if not code_to_run:
+                msg = "run_script skipped: no script code or file_id configured"
+                rule_reports[rk]["did"].append(msg)
+                what_happened.append(f"[{rule_name}] {msg}")
+            elif "shuffle" not in locals() and "shuffle" not in globals() or shuffle is None:
+                msg = "run_script skipped: shuffle.run() client not available"
+                rule_reports[rk]["did"].append(msg)
+                what_happened.append(f"[{rule_name}] {msg}")
+            else:
+                try:
+                    script_res = shuffle.run(
+                        app="Shuffle Tools",
+                        action="execute_python",
+                        org_id=source_org_id,
+                        params={"code": code_to_run},
+                    )
+                    ok = not (isinstance(script_res, dict) and script_res.get("success") is False)
+                    scripts_run.append({
+                        "rule_id": rule_id,
+                        "rule_name": rule_name,
+                        "success": ok,
+                        "result": script_res,
+                    })
+                    msg = "executed custom Python script via shuffle.run(Shuffle Tools/execute_python)" if ok else f"custom Python script failed: {script_res}"
+                    rule_reports[rk]["did"].append(msg)
+                    what_happened.append(f"[{rule_name}] {msg}")
+                except Exception as e:
+                    scripts_run.append({
+                        "rule_id": rule_id,
+                        "rule_name": rule_name,
+                        "success": False,
+                        "error": str(e),
+                    })
+                    msg = f"custom Python script error: {str(e)}"
+                    rule_reports[rk]["did"].append(msg)
+                    what_happened.append(f"[{rule_name}] {msg}")
 
 # ── PHASE 3: Persist final entity state once at the very end ───────────────
 db_updated = False
@@ -8651,6 +8982,8 @@ output_payload = {
     "target_org_id": target_org_id,
     "target_region": target_region,
     "target_region_url": target_region_url,
+    "notifications_sent": notifications_sent,
+    "scripts_run": scripts_run,
     "stats_key": f"routing_rule_{rule_order[0][3]}" if len(rule_order) > 0 else "routing_rules_matched",
     "stats_value": 1 if len(rule_order) > 0 else 0,
 }
