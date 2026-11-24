@@ -8552,6 +8552,7 @@ target_region = ""
 target_region_url = ""
 notifications_sent = []
 scripts_run = []
+agent_runs = []
 
 SHUFFLE_CANONICAL_REGIONS = {
     "uk": "uk",
@@ -8708,8 +8709,77 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                 what_happened.append(f"[{rule_name}] {msg}")
 
         elif atype == "run_agent":
-            prompt = str(action.get("value") or "").strip()
+            prompt = str(action.get("value") or action.get("prompt") or "").strip()
             if prompt:
+                base_url = ""
+                auth_token = ""
+                exec_id = ""
+                if "self" in locals() or "self" in globals():
+                    base_url = str(getattr(self, "url", "") or getattr(self, "base_url", "") or "").strip().rstrip("/")
+                    auth_token = str(getattr(self, "authorization", "") or "").strip()
+                    exec_id = str(getattr(self, "current_execution_id", "") or "").strip()
+                if not base_url:
+                    base_url = str(os.environ.get("BASE_URL") or os.environ.get("SHUFFLE_BACKEND_URL") or "").strip().rstrip("/")
+                if not auth_token:
+                    auth_token = str(os.environ.get("AUTHORIZATION") or "").strip()
+                if not exec_id:
+                    exec_id = str(os.environ.get("EXECUTIONID") or "").strip()
+
+                agent_exec_id = ""
+                agent_auth = ""
+                agent_resp_data = {}
+                agent_ok = False
+                agent_err = ""
+
+                if base_url and exec_id and auth_token:
+                    agent_url = f"{base_url}/api/v1/agent?execution_id={exec_id}&authorization={auth_token}"
+                    agent_headers = {"Content-Type": "application/json"}
+                    if source_org_id:
+                        agent_headers["Org-Id"] = str(source_org_id)
+                    agent_params = {
+                        "input": {
+                            "text": f"TASK: {prompt}\n\nKey: {item_key}\nCategory: {item_cat}\n\nRAW DATA:\n{json.dumps(cur_exec)}",
+                        },
+                    }
+                    tool_name = str(action.get("tool_name") or action.get("toolName") or action.get("apps") or "").strip()
+                    if tool_name:
+                        agent_params["tool_name"] = tool_name
+                    tmpl = str(action.get("template") or "").strip()
+                    if tmpl:
+                        agent_params["template"] = tmpl
+                    try:
+                        import requests as _req
+                        resp = _req.post(
+                            agent_url,
+                            headers=agent_headers,
+                            json={"method": "tools/call", "params": agent_params},
+                            timeout=20,
+                            verify=False,
+                        )
+                        try:
+                            agent_resp_data = resp.json()
+                        except Exception:
+                            agent_resp_data = {"raw": resp.text}
+                        agent_ok = 200 <= resp.status_code < 300 and agent_resp_data.get("success", True)
+                        agent_exec_id = str(agent_resp_data.get("execution_id") or agent_resp_data.get("id") or "").strip()
+                        agent_auth = str(agent_resp_data.get("authorization") or "").strip()
+                        if not agent_ok:
+                            agent_err = str(agent_resp_data.get("reason") or agent_resp_data.get("error") or agent_resp_data.get("raw") or f"HTTP {resp.status_code}")
+                    except Exception as e:
+                        agent_err = str(e)
+                else:
+                    agent_err = "missing execution_id, authorization, or base_url"
+
+                agent_runs.append({
+                    "rule_id": rule_id,
+                    "rule_name": rule_name,
+                    "success": bool(agent_ok),
+                    "execution_id": agent_exec_id,
+                    "authorization": agent_auth,
+                    "response": agent_resp_data,
+                    **({"error": agent_err} if agent_err else {}),
+                })
+
                 cur_act = cur_exec.get("activity")
                 if not isinstance(cur_act, list):
                     cur_act = []
@@ -8717,7 +8787,7 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                 content = f"@AIAgent {prompt}"
                 already = any(it.get("type") == "comment" and it.get("content", "").strip().startswith(f"@AIAgent {prompt}") for it in cur_act if isinstance(it, dict))
                 if not already:
-                    cur_act.append({
+                    act_entry = {
                         "id": f"routing-agent-{now_ms}-{len(cur_act)}",
                         "type": "comment",
                         "user": "Automated Routing Rules",
@@ -8725,11 +8795,21 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                         "content": content,
                         "details": {"source": "incident_routing_rule", "rule": rule_name, "run_agent": True},
                         "attachments": [],
-                        "ai_handled": False,
-                    })
+                        "ai_handled": bool(agent_ok and agent_exec_id),
+                    }
+                    if agent_exec_id:
+                        act_entry["execution_id"] = agent_exec_id
+                    if agent_auth:
+                        act_entry["authorization"] = agent_auth
+                    cur_act.append(act_entry)
                     changed = True
                     record_field_change("agent_prompt", "none", prompt, rule_name)
-                    msg = f"queued @AIAgent: '{prompt}'"
+                    if agent_ok and agent_exec_id:
+                        msg = f"started @AIAgent ({agent_exec_id}): '{prompt}'"
+                    elif agent_ok:
+                        msg = f"queued @AIAgent: '{prompt}'"
+                    else:
+                        msg = f"queued @AIAgent: '{prompt}' (direct run note: {agent_err})"
                     rule_reports[rk]["did"].append(msg)
                     what_happened.append(f"[{rule_name}] {msg}")
                 else:
@@ -8984,6 +9064,7 @@ output_payload = {
     "target_region_url": target_region_url,
     "notifications_sent": notifications_sent,
     "scripts_run": scripts_run,
+    "agent_runs": agent_runs,
     "stats_key": f"routing_rule_{rule_order[0][3]}" if len(rule_order) > 0 else "routing_rules_matched",
     "stats_value": 1 if len(rule_order) > 0 else 0,
 }
