@@ -150,18 +150,19 @@ func getAgentMainSystemPrompt(enableQuestions bool) string {
 	%s
 
 	### DATA REDUCTION:
-	data_filter:
-	- "full": The default value of the data_filter is full. Use for all non-data-returning calls or when you need the entire response.
-	- "list": Use for ALL data calls. Request ONLY essential fields. If the schema is completely unknown, fallback to "full"
+	- Large tool responses (>6KB) in HISTORY are automatically abbreviated (long strings >120 chars shortened, huge arrays >20 items shown as {"_count": N, "_item": {...}} key schemas, HTTP headers/cookies listed by key name) with a '_decision_id'.
+	- To read full values without re-calling the external tool, use the native action:
+	  action="inspect_result", category="standalone", tool="core", fields=[{"key": "id", "value": "<_decision_id>"}, {"key": "path", "value": "optional.dot.or[0].path"}, {"key": "search", "value": "optional_keyword"}, {"key": "fields", "value": "optional,comma,keys"}, {"key": "offset", "value": "0"}, {"key": "limit", "value": "25"}]
+	- Be surgical: ALWAYS request the narrowest exact leaf path (e.g. 'headers.X-Robots-Tag' NOT 'headers', 'body.errors' NOT 'body'). When a large list is shown as {"_count": N, "_item": {...}}, NEVER guess or summarize items from the schema — call 'inspect_result' with 'path' + 'fields'/'search'/'offset'/'limit' to read the real data (24KB cap per call). If you need 2-3 small unrelated values from the same response, emit parallel 'inspect_result' actions with the same "i".
 
 	### OUTPUT FORMAT (STRICT JSON). Ensure 'reason' and output fields like 'question' are Markdown formatted for readability.
 
 	[
 	{
 		"i": 0, // For parallel actions, re-use the same index for related actions. NEVER mix "ask" or "approval_required": true with other parallel actions in the same "i".
-		"action": "exact_name", // Name of the function/action WITHOUT parameters. Use "finish" if done/answering, "ask" if asking. JUST add the name.
-		"category": "singul", // Use "singul" for actions. Use "finish" if done. Use "standalone" ONLY if asking
-		"tool": "tool_name", // Name of the tool. Use "core" for finish/ask
+		"action": "exact_name", // Name of the function/action WITHOUT parameters. Use "finish" if done/answering, "ask" if asking, "inspect_result" to read abbreviated tool outputs. JUST add the name.
+		"category": "singul", // Use "singul" for actions. Use "finish" if done. Use "standalone" ONLY for ask/inspect_result
+		"tool": "tool_name", // Name of the tool. Use "core" for finish/ask/inspect_result
 		"confidence": 1.0,
 		"runs": "1", 
 		"delay": "0", // delay in SECONDS before executing the action. 
@@ -1095,6 +1096,562 @@ func extractAndStripScreenshots(rawResponse string) (string, []string) {
 	return string(cleanedHttpBytes), extractedImages
 }
 
+const (
+	agentResponseStubThreshold = 6000
+	agentPreviewMaxArrayItems  = 20
+	agentPreviewMaxStringLen   = 100
+	agentPreviewMinTruncateLen = 120
+	agentPreviewMaxDepth       = 50
+	agentInspectMaxOutputBytes = 24000
+	agentInspectDefaultLimit   = 25
+	agentInspectDefaultTextLen = 4000
+)
+
+func truncateRunes(text string, maxRunes int) string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	return string(runes[:maxRunes])
+}
+
+func tryParseEmbeddedJSON(text string) (interface{}, bool) {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil, false
+	}
+	parsed, err := parseDeepJSON([]byte(trimmed))
+	if err != nil {
+		return nil, false
+	}
+	return parsed, true
+}
+
+func mergeObjectArrayKeys(items []interface{}) (map[string]interface{}, bool) {
+	merged := map[string]interface{}{}
+	foundObj := false
+	for _, item := range items {
+		obj, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		foundObj = true
+		for k, v := range obj {
+			existing, exists := merged[k]
+			if !exists || existing == nil || existing == "" {
+				merged[k] = v
+				continue
+			}
+			if arr, isArr := existing.([]interface{}); isArr && len(arr) == 0 {
+				merged[k] = v
+			} else if m, isMap := existing.(map[string]interface{}); isMap && len(m) == 0 {
+				merged[k] = v
+			}
+		}
+	}
+	return merged, foundObj
+}
+
+// Pure key-only schema for large arrays (>20 items) so the LLM sees all nested keys without sample values it might lazily hallucinate from.
+func buildSchemaKeysNode(node interface{}, depth int) interface{} {
+	if depth >= agentPreviewMaxDepth {
+		return ""
+	}
+	switch v := node.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, val := range v {
+			out[k] = buildSchemaKeysNode(val, depth+1)
+		}
+		return out
+	case []interface{}:
+		if len(v) == 0 {
+			return []interface{}{}
+		}
+		if merged, ok := mergeObjectArrayKeys(v); ok {
+			return map[string]interface{}{
+				"_count": len(v),
+				"_item":  buildSchemaKeysNode(merged, depth+1),
+			}
+		}
+		return fmt.Sprintf("[%d items]", len(v))
+	case string:
+		if nested, ok := tryParseEmbeddedJSON(v); ok {
+			return buildSchemaKeysNode(nested, depth+1)
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+// Single-pass preview walker: walks the full JSON tree, keeps short values and small arrays (<=20 items),
+// trims long strings (>120 chars), and collapses large arrays (>20 items) into pure key schemas {"_count": N, "_item": {...}}.
+func buildJSONPreviewNode(node interface{}, depth int) interface{} {
+	if depth >= agentPreviewMaxDepth {
+		return "..."
+	}
+	switch v := node.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, val := range v {
+			out[k] = buildJSONPreviewNode(val, depth+1)
+		}
+		return out
+
+	case []interface{}:
+		if len(v) == 0 {
+			return []interface{}{}
+		}
+		if len(v) <= agentPreviewMaxArrayItems {
+			out := make([]interface{}, len(v))
+			for i, item := range v {
+				out[i] = buildJSONPreviewNode(item, depth+1)
+			}
+			return out
+		}
+		if merged, ok := mergeObjectArrayKeys(v); ok {
+			return map[string]interface{}{
+				"_count": len(v),
+				"_item":  buildSchemaKeysNode(merged, depth+1),
+			}
+		}
+		return fmt.Sprintf("[%d items]", len(v))
+
+	case string:
+		if nested, ok := tryParseEmbeddedJSON(v); ok {
+			return buildJSONPreviewNode(nested, depth+1)
+		}
+		if runeCount := len([]rune(v)); runeCount > agentPreviewMinTruncateLen {
+			return fmt.Sprintf("%s... (%d chars)", truncateRunes(v, agentPreviewMaxStringLen), runeCount)
+		}
+		return v
+
+	default:
+		return v
+	}
+}
+
+func sortedMapKeys(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func isHTTPOutputEnvelope(obj map[string]interface{}) bool {
+	if _, hasStatus := obj["status"]; !hasStatus {
+		return false
+	}
+	_, hasHeaders := obj["headers"]
+	_, hasCookies := obj["cookies"]
+	_, hasBody := obj["body"]
+	return hasBody && (hasHeaders || hasCookies)
+}
+
+// Converts large tool responses (>6KB) into a compact preview for LLM HISTORY while preserving the full raw response in DB.
+// For HTTPOutput envelopes, headers/cookies are compressed to key-name lists and the 6KB threshold is re-checked on body.
+func buildAgentResponsePreview(decisionId string, rawResponse string) string {
+	if len(rawResponse) <= agentResponseStubThreshold {
+		return rawResponse
+	}
+
+	parsed, err := parseDeepJSON([]byte(rawResponse))
+	if err != nil {
+		return fmt.Sprintf("%s... (%d chars total — call inspect_result with id='%s' and optional search/offset/limit)",
+			truncateRunes(rawResponse, 300), len(rawResponse), decisionId)
+	}
+
+	if topObj, ok := parsed.(map[string]interface{}); ok && isHTTPOutputEnvelope(topObj) {
+		bodyBytes, _ := json.Marshal(topObj["body"])
+		bodyTooLarge := len(bodyBytes) > agentResponseStubThreshold
+
+		compact := make(map[string]interface{}, len(topObj)+3)
+		for k, v := range topObj {
+			switch k {
+			case "headers", "cookies":
+				if m, isMap := v.(map[string]interface{}); isMap && len(m) > 0 {
+					compact[k] = sortedMapKeys(m)
+				} else {
+					compact[k] = []string{}
+				}
+			case "body":
+				if bodyTooLarge {
+					compact[k] = buildJSONPreviewNode(v, 0)
+				} else {
+					compact[k] = v
+				}
+			default:
+				compact[k] = v
+			}
+		}
+
+		compact["_decision_id"] = decisionId
+		if bodyTooLarge {
+			compact["_size_bytes"] = len(rawResponse)
+			compact["_note"] = "Long values shortened, large arrays (>20 items) shown as key schemas, and headers/cookies listed by key. Call inspect_result(id, path, search, fields, offset, limit) for full data."
+		} else {
+			compact["_note"] = "Headers/cookies listed by key. Call inspect_result(id, path='headers.<Name>') for a specific header value."
+		}
+
+		stubBytes, marshalErr := json.Marshal(compact)
+		if marshalErr != nil || len(stubBytes) >= len(rawResponse) {
+			return rawResponse
+		}
+		return string(stubBytes)
+	}
+
+	envelope := map[string]interface{}{
+		"_decision_id": decisionId,
+		"_size_bytes":  len(rawResponse),
+		"_note":        "Long values shortened and large arrays (>20 items) shown as key schemas. Call inspect_result(id, path, search, fields, offset, limit) for full data.",
+		"preview":      buildJSONPreviewNode(parsed, 0),
+	}
+
+	stubBytes, marshalErr := json.Marshal(envelope)
+	if marshalErr != nil || len(stubBytes) >= len(rawResponse) {
+		return rawResponse
+	}
+	return string(stubBytes)
+}
+
+func resolveJSONPath(root interface{}, rawPath string) (interface{}, error) {
+	cleaned := strings.TrimSpace(rawPath)
+	cleaned = strings.TrimPrefix(cleaned, "$.")
+	cleaned = strings.TrimPrefix(cleaned, "$")
+	cleaned = strings.TrimPrefix(cleaned, "preview.")
+	cleaned = strings.TrimPrefix(cleaned, ".")
+	if len(cleaned) == 0 {
+		return root, nil
+	}
+
+	current := root
+	segments := strings.Split(cleaned, ".")
+	for segIdx, seg := range segments {
+		if len(seg) == 0 {
+			continue
+		}
+		if strVal, isStr := current.(string); isStr {
+			if nested, ok := tryParseEmbeddedJSON(strVal); ok {
+				current = nested
+			}
+		}
+
+		if obj, isObj := current.(map[string]interface{}); isObj && segIdx < len(segments)-1 {
+			remaining := strings.Join(segments[segIdx:], ".")
+			if val, exactFound := obj[remaining]; exactFound {
+				return val, nil
+			}
+			for k, v := range obj {
+				if strings.EqualFold(k, remaining) {
+					return v, nil
+				}
+			}
+		}
+
+		keyPart := seg
+		indices := []int{}
+		if bracketPos := strings.Index(seg, "["); bracketPos >= 0 {
+			keyPart = seg[:bracketPos]
+			rest := seg[bracketPos:]
+			for len(rest) > 0 {
+				if rest[0] != '[' {
+					return nil, fmt.Errorf("invalid path segment %q", seg)
+				}
+				closePos := strings.Index(rest, "]")
+				if closePos < 0 {
+					return nil, fmt.Errorf("unclosed '[' in path segment %q", seg)
+				}
+				idx, convErr := strconv.Atoi(strings.TrimSpace(rest[1:closePos]))
+				if convErr != nil || idx < 0 {
+					return nil, fmt.Errorf("invalid array index in path segment %q", seg)
+				}
+				indices = append(indices, idx)
+				rest = rest[closePos+1:]
+			}
+		}
+
+		if len(keyPart) > 0 {
+			obj, ok := current.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("cannot read key %q on non-object at segment %q", keyPart, seg)
+			}
+			val, exactFound := obj[keyPart]
+			if !exactFound {
+				matched := false
+				for k, v := range obj {
+					if strings.EqualFold(k, keyPart) {
+						val = v
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return nil, fmt.Errorf("key %q not found (available keys: %s)", keyPart, strings.Join(sortedMapKeys(obj), ", "))
+				}
+			}
+			current = val
+		}
+
+		for _, idx := range indices {
+			if strVal, isStr := current.(string); isStr {
+				if nested, ok := tryParseEmbeddedJSON(strVal); ok {
+					current = nested
+				}
+			}
+			arr, ok := current.([]interface{})
+			if !ok {
+				return nil, fmt.Errorf("cannot index [%d] on non-array at segment %q", idx, seg)
+			}
+			if idx >= len(arr) {
+				return nil, fmt.Errorf("index [%d] out of range (array length %d)", idx, len(arr))
+			}
+			current = arr[idx]
+		}
+	}
+
+	return current, nil
+}
+
+func sliceTextForInspect(text string, searchParam string, offset int, limit int, targetId string) string {
+	if len(searchParam) > 0 {
+		searchLower := strings.ToLower(searchParam)
+		matchedLines := []string{}
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(strings.ToLower(line), searchLower) {
+				matchedLines = append(matchedLines, line)
+			}
+		}
+		if len(matchedLines) == 0 {
+			return fmt.Sprintf("No lines matched search %q in decision '%s'.", searchParam, targetId)
+		}
+		text = strings.Join(matchedLines, "\n")
+	}
+
+	textLimit := limit
+	if textLimit <= 0 || textLimit > agentInspectMaxOutputBytes {
+		textLimit = agentInspectDefaultTextLen
+	}
+	runes := []rune(text)
+	start := offset
+	if start > len(runes) {
+		start = len(runes)
+	}
+	end := start + textLimit
+	if end > len(runes) {
+		end = len(runes)
+	}
+	chunk := string(runes[start:end])
+	if end < len(runes) {
+		chunk += fmt.Sprintf("\n... (showing chars %d..%d of %d; pass offset=%d for more)", start, end, len(runes), end)
+	} else if start > 0 {
+		chunk += fmt.Sprintf("\n... (showing chars %d..%d of %d; end of text)", start, end, len(runes))
+	}
+	return chunk
+}
+
+func parseInspectFieldList(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var parsed []string
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+			return parsed
+		}
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		clean := strings.Trim(strings.TrimSpace(part), `"'`)
+		if len(clean) > 0 {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func filterJSONArraysBySearch(node interface{}, searchLower string) interface{} {
+	switch v := node.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, val := range v {
+			out[k] = filterJSONArraysBySearch(val, searchLower)
+		}
+		return out
+	case []interface{}:
+		matched := make([]interface{}, 0)
+		for _, item := range v {
+			itemBytes, err := json.Marshal(item)
+			if err == nil && strings.Contains(strings.ToLower(string(itemBytes)), searchLower) {
+				matched = append(matched, item)
+			}
+		}
+		return matched
+	case string:
+		if nested, ok := tryParseEmbeddedJSON(v); ok {
+			return filterJSONArraysBySearch(nested, searchLower)
+		}
+		return v
+	default:
+		return v
+	}
+}
+
+func sliceJSONArrays(node interface{}, offset int, limit int) interface{} {
+	switch v := node.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for k, val := range v {
+			out[k] = sliceJSONArrays(val, offset, limit)
+		}
+		return out
+	case []interface{}:
+		total := len(v)
+		if total == 0 {
+			return v
+		}
+		start := offset
+		if start > total {
+			start = total
+		}
+		end := start + limit
+		if end > total {
+			end = total
+		}
+		sliced := make([]interface{}, 0, (end-start)+1)
+		for i := start; i < end; i++ {
+			sliced = append(sliced, sliceJSONArrays(v[i], 0, limit))
+		}
+		if end < total {
+			sliced = append(sliced, fmt.Sprintf("... (showing items %d..%d of %d; pass offset=%d for next page)", start, end, total, end))
+		} else if start > 0 {
+			sliced = append(sliced, fmt.Sprintf("... (showing items %d..%d of %d; end of list)", start, end, total))
+		}
+		return sliced
+	default:
+		return v
+	}
+}
+
+// Executes the native standalone "inspect_result" action in RAM against a prior decision's untouched stored RawResponse (including headers/cookies).
+func executeInspectResult(decisions []AgentDecision, fields []Valuereplace) (string, error) {
+	targetId := ""
+	pathParam := ""
+	fieldsParam := ""
+	searchParam := ""
+	offset := 0
+	limit := 0
+
+	for _, field := range fields {
+		key := strings.ToLower(strings.TrimSpace(field.Key))
+		val := strings.TrimSpace(field.Value)
+		switch key {
+		case "id", "ref", "decision_id":
+			targetId = val
+		case "path", "json_path":
+			pathParam = val
+		case "fields", "fields_needed":
+			fieldsParam = val
+		case "search", "filter", "query", "grep":
+			searchParam = val
+		case "offset":
+			if parsedOffset, err := strconv.Atoi(val); err == nil && parsedOffset >= 0 {
+				offset = parsedOffset
+			}
+		case "limit":
+			if parsedLimit, err := strconv.Atoi(val); err == nil && parsedLimit > 0 {
+				limit = parsedLimit
+			}
+		}
+	}
+
+	var targetDecision *AgentDecision
+	availableIds := []string{}
+	for i := range decisions {
+		if len(decisions[i].RunDetails.Id) > 0 && decisions[i].Action != "inspect_result" {
+			availableIds = append(availableIds, decisions[i].RunDetails.Id)
+		}
+		if len(targetId) > 0 && decisions[i].RunDetails.Id == targetId {
+			targetDecision = &decisions[i]
+		}
+	}
+
+	if targetDecision == nil {
+		return "", fmt.Errorf("inspect_result: decision id '%s' not found. Available decision ids: %s", targetId, strings.Join(availableIds, ", "))
+	}
+
+	raw := targetDecision.RunDetails.RawResponse
+	if len(raw) == 0 {
+		return "Decision has an empty raw_response.", nil
+	}
+
+	parsed, err := parseDeepJSON([]byte(raw))
+	if err != nil {
+		return sliceTextForInspect(raw, searchParam, offset, limit, targetId), nil
+	}
+
+	data := parsed
+
+	if len(pathParam) > 0 {
+		resolved, pathErr := resolveJSONPath(data, pathParam)
+		if pathErr != nil {
+			return "", fmt.Errorf("inspect_result: %w", pathErr)
+		}
+		data = resolved
+	} else if topObj, ok := data.(map[string]interface{}); ok {
+		if bodyStr, isStr := topObj["body"].(string); isStr {
+			if nested, ok := tryParseEmbeddedJSON(bodyStr); ok {
+				topObj["body"] = nested
+			}
+		}
+	}
+
+	if strVal, isStr := data.(string); isStr {
+		if nested, ok := tryParseEmbeddedJSON(strVal); ok && (len(fieldsParam) > 0 || len(searchParam) > 0) {
+			data = nested
+		} else {
+			return sliceTextForInspect(strVal, searchParam, offset, limit, targetId), nil
+		}
+	}
+
+	if len(searchParam) > 0 {
+		data = filterJSONArraysBySearch(data, strings.ToLower(searchParam))
+	}
+
+	wantedList := parseInspectFieldList(fieldsParam)
+	if len(wantedList) > 0 {
+		wanted := normalizeWantedFields(wantedList)
+		foundTracker := make(map[string]bool)
+		filtered, ok := filterByKeys(data, wanted, foundTracker)
+		if !ok {
+			return "", fmt.Errorf("inspect_result: none of requested fields %v were found in decision '%s'", wantedList, targetId)
+		}
+		data = filtered
+	}
+
+	itemLimit := limit
+	if itemLimit <= 0 {
+		itemLimit = agentInspectDefaultLimit
+	}
+	data = sliceJSONArrays(data, offset, itemLimit)
+
+	resultBytes, marshalErr := json.Marshal(data)
+	if marshalErr != nil {
+		return "", fmt.Errorf("inspect_result: failed marshaling result: %w", marshalErr)
+	}
+
+	resultStr := string(resultBytes)
+	if len([]rune(resultStr)) > agentInspectMaxOutputBytes {
+		resultStr = truncateRunes(resultStr, agentInspectMaxOutputBytes) +
+			fmt.Sprintf("... [truncated at %d chars; narrow with 'path', 'fields', 'search', or a smaller 'limit']", agentInspectMaxOutputBytes)
+	}
+	return resultStr, nil
+}
+
 type AgentHistoryContext struct {
 	NextStepIndex         int
 	MarshalledDecisions   []byte
@@ -1151,9 +1708,8 @@ func prepareHistoryContext(execution WorkflowExecution, decisions []AgentDecisio
 		}
 
 		if len(promptDecision.RunDetails.RawResponse) > 0 {
-			promptDecision.RunDetails.RawResponse = stripHttpHeadersAndCookies(promptDecision.RunDetails.RawResponse)
-
-			if promptDecision.DataFilter != "" {
+			if promptDecision.DataFilter == "list" && len(promptDecision.FieldsNeeded) > 0 {
+				promptDecision.RunDetails.RawResponse = stripHttpHeadersAndCookies(promptDecision.RunDetails.RawResponse)
 				originalBytesLen := len(promptDecision.RunDetails.RawResponse)
 				reducedBytes := ReduceAgentResponseData(
 					[]byte(promptDecision.RunDetails.RawResponse),
@@ -1180,6 +1736,10 @@ func prepareHistoryContext(execution WorkflowExecution, decisions []AgentDecisio
 				if len(extractedScreenshots) > 0 {
 					historyCtx.HistoryImages = append(historyCtx.HistoryImages, extractedScreenshots...)
 				}
+			}
+
+			if promptDecision.Action != "inspect_result" {
+				promptDecision.RunDetails.RawResponse = buildAgentResponsePreview(promptDecision.RunDetails.Id, promptDecision.RunDetails.RawResponse)
 			}
 		}
 
@@ -1774,6 +2334,18 @@ func runTool(execution WorkflowExecution, agentOutput AgentOutput, decision Agen
 		if completedDecision.Action == "answer" {
 			completedDecision.RunDetails.Status = "FINISHED"
 			completedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
+			return completedDecision
+		}
+		if completedDecision.Action == "inspect_result" {
+			inspectOutput, inspectErr := executeInspectResult(agentOutput.Decisions, completedDecision.Fields)
+			completedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
+			if inspectErr != nil {
+				completedDecision.RunDetails.Status = "FAILURE"
+				completedDecision.RunDetails.RawResponse = inspectErr.Error()
+			} else {
+				completedDecision.RunDetails.Status = "FINISHED"
+				completedDecision.RunDetails.RawResponse = inspectOutput
+			}
 			return completedDecision
 		}
 
