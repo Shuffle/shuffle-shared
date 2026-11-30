@@ -22,7 +22,9 @@ import (
 	"crypto/sha256"
 	"math"
 	"math/rand"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -424,10 +426,18 @@ func SetCache(ctx context.Context, name string, data []byte, expiration int32, u
 
 				var err error
 				if len(memcached) > 0 {
+					expSeconds := expiration * 60
+					if useMilliseconds {
+						expSeconds = expiration / 1000
+						if expSeconds < 1 {
+							expSeconds = 1
+						}
+					}
+
 					newitem := &gomemcache.Item{
 						Key:        keyname,
 						Value:      parsedData,
-						Expiration: expiration * 60,
+						Expiration: expSeconds,
 					}
 
 					err = mc.Set(newitem)
@@ -469,10 +479,18 @@ func SetCache(ctx context.Context, name string, data []byte, expiration int32, u
 
 			var err error
 			if len(memcached) > 0 {
+				expSeconds := expiration * 60
+				if useMilliseconds {
+					expSeconds = expiration / 1000
+					if expSeconds < 1 {
+						expSeconds = 1
+					}
+				}
+
 				newitem := &gomemcache.Item{
 					Key:        name,
 					Value:      data,
-					Expiration: expiration * 60,
+					Expiration: expSeconds,
 				}
 
 				err = mc.Set(newitem)
@@ -832,7 +850,7 @@ func archiveOldStatsToGCSBucket(ctx context.Context, orgId string, stats *Execut
 	archiveCacheKey := fmt.Sprintf("gcs_archive_%s", orgId)
 	if cacheVal, cacheErr := GetCache(ctx, archiveCacheKey); cacheErr == nil {
 		log.Printf("[DEBUG] archiveOldStatsToGCSBucket: skipping org %s – archive in progress (key=%s val=%v)", orgId, archiveCacheKey, cacheVal)
-		return nil
+		return fmt.Errorf("archiveOldStatsToGCSBucket: archive already in progress for org %s", orgId)
 	} else {
 		log.Printf("[DEBUG] archiveOldStatsToGCSBucket: proceeding for org %s (key=%s not set)", orgId, archiveCacheKey)
 	}
@@ -1124,8 +1142,10 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 		//log.Printf("[DEBUG] Incremented org stats for %s", orgId)
 	} else {
 		maxRetries := 3
+		schemaMismatch := false
 		for i := 0; i < maxRetries; i++ {
 			concurrentTxn = false
+			schemaMismatch = false
 
 			tx, err := project.Dbclient.NewTransaction(ctx)
 			if err != nil {
@@ -1137,12 +1157,17 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 			if err := tx.Get(key, orgStatistics); err != nil {
 				if strings.Contains(fmt.Sprintf("%s", err), "no such entity") {
 					log.Printf("[DEBUG] Continuing by creating entity for org %s", orgId)
+				} else if strings.Contains(fmt.Sprintf("%s", err), "cannot load field") {
+					tx.Rollback()
+					schemaMismatch = true
+					errMsg = fmt.Sprintf("%s", err)
+					log.Printf("[ERROR] Schema mismatch on load for org %s (%s) - skipping write to avoid data loss", orgId, err)
+					time.Sleep(time.Duration(200*(i+1)) * time.Millisecond)
+					continue
 				} else {
-					if !strings.Contains(fmt.Sprintf("%s", err), "cannot load field") {
 						log.Printf("[ERROR] Failed getting stats in increment: %s", err)
 						tx.Rollback()
 						return err
-					}
 				}
 			}
 
@@ -1173,6 +1198,31 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 					time.Sleep(time.Duration(200*(i+1)) * time.Millisecond)
 					continue
 				}
+
+				if strings.Contains(fmt.Sprintf("%s", err), "entity is too big") || strings.Contains(fmt.Sprintf("%s", err), "is longer than") {
+					log.Printf("[WARNING] Entity too big for org %s – attempting to archive to GCS", orgId)
+
+					if archiveErr := archiveOldStatsToGCSBucket(ctx, orgId, orgStatistics); archiveErr != nil {
+						log.Printf("[ERROR] GCS archive failed for org %s: %s – cannot trim stats without backup, returning original error", orgId, archiveErr)
+						return err
+					}
+
+					if len(orgStatistics.DailyStatistics) > 60 {
+						sort.Slice(orgStatistics.DailyStatistics, func(a, b int) bool {
+							return orgStatistics.DailyStatistics[a].Date.Before(orgStatistics.DailyStatistics[b].Date)
+						})
+						orgStatistics.DailyStatistics = orgStatistics.DailyStatistics[len(orgStatistics.DailyStatistics)-60:]
+					}
+
+					if _, retryErr := project.Dbclient.Put(ctx, key, orgStatistics); retryErr != nil {
+						log.Printf("[ERROR] Retry put failed for org %s: %s", orgId, retryErr)
+						return retryErr
+					}
+
+					log.Printf("[INFO] Saved trimmed stats (last 60 days) for org %s after archiving overflow to GCS", orgId)
+					break
+				}
+
 				return err
 			}
 
@@ -1181,6 +1231,11 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 
 		if concurrentTxn {
 			log.Printf("[ERROR] Failed to update stats for org %s after %d retries: concurrent transaction error: %s", orgId, maxRetries, errMsg)
+			return errors.New(errMsg)
+		}
+
+		if schemaMismatch {
+			log.Printf("[ERROR] Failed to update stats for org %s after %d retries: schema mismatch between HA backends kept dropping daily_statistics on load, skipped write(s) to avoid data loss: %s", orgId, maxRetries, errMsg)
 			return errors.New(errMsg)
 		}
 
@@ -1623,6 +1678,9 @@ func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecut
 		if err == nil {
 			cacheData := string(cache.([]uint8))
 			if len(cacheData) > 0 {
+				if isAgentAction(action.Action) {
+					cacheData = cleanAgentResultString(cacheData)
+				}
 				return cacheData, nil
 				//return "", errors.New(fmt.Sprintf("File '%s' doesn't exist (cache).", fullParsedPath))
 			}
@@ -1695,7 +1753,11 @@ func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecut
 		}
 	}
 
-	return string(data), nil
+	resultStr := string(data)
+	if isAgentAction(action.Action) {
+		resultStr = cleanAgentResultString(resultStr)
+	}
+	return resultStr, nil
 }
 
 func SanitizeExecution(workflowExecution WorkflowExecution) WorkflowExecution {
@@ -1938,7 +2000,19 @@ func getCloudFileApp(ctx context.Context, workflowApp WorkflowApp, id string) (W
 	return workflowApp, nil
 }
 
+// Actions come from a local spec instead when SHUFFLE_APP_SPECS lists one for this app
 func GetApp(ctx context.Context, id string, user User, skipCache bool) (*WorkflowApp, error) {
+	app, err := getStoredApp(ctx, id, user, skipCache)
+	if err == nil && app != nil {
+		if actions, ok := getLocalAppSpecActions(app.ID); ok {
+			app.Actions = actions
+		}
+	}
+
+	return app, err
+}
+
+func getStoredApp(ctx context.Context, id string, user User, skipCache bool) (*WorkflowApp, error) {
 	workflowApp := &WorkflowApp{}
 	if len(id) == 0 {
 		return workflowApp, errors.New("No ID provided to get an app")
@@ -2108,6 +2182,14 @@ func GetApp(ctx context.Context, id string, user User, skipCache bool) (*Workflo
 
 			} else {
 				//log.Printf("[DEBUG] Returning %s (%s) normally", workflowApp.Name, id)
+			}
+
+			// Other regions only get a public app's actions when someone activates it there
+			if len(workflowApp.Actions) == 0 && workflowApp.Public && project.Environment == "cloud" && gceProject != "shuffler" {
+				mainApp, err := getPublicAppFromMain(ctx, id)
+				if err == nil {
+					workflowApp = &mainApp
+				}
 			}
 		}
 	}
@@ -3126,26 +3208,12 @@ func GetWorkflow(ctx context.Context, id string, skipHealth ...bool) (*Workflow,
 				}
 
 				// Somehow this can happen. Reverting to LATEST revision
-				if len(workflow.Actions) > 0 && len(workflow.Triggers) == 0 {
+				if len(workflow.Actions) > 0 && len(workflow.Triggers) == 0 && !workflow.BackgroundProcessing {
 					revisions, err := ListWorkflowRevisions(ctx, workflow.ID, 2)
 					if err != nil {
 						log.Printf("[WARNING] Failed getting revisions during trigger load for workflow %s: %s", workflow.ID, err)
-					} else {
-						if len(revisions) > 0 {
-							for _, revision := range revisions {
-								if revision.ID != workflow.ID {
-									continue
-								}
-
-								if len(revision.Triggers) > 0 {
-									workflow.Triggers = revision.Triggers
-									break
-								}
-							}
-
-							//log.Printf("[INFO] Reverting to revision triggers for workflow %s from 0 triggers to %d triggers", workflow.ID, len(revisions[0].Triggers))
-							workflow.Triggers = revisions[0].Triggers
-						}
+					} else if len(revisions) > 0 && revisions[0].ID == workflow.ID && len(revisions[0].Triggers) > 0 {
+						workflow.Triggers = revisions[0].Triggers
 					}
 				}
 
@@ -3255,26 +3323,12 @@ func GetWorkflow(ctx context.Context, id string, skipHealth ...bool) (*Workflow,
 	}
 
 	// Somehow this can happen. Reverting to LATEST revision
-	if len(workflow.Actions) > 0 && len(workflow.Triggers) == 0 {
+	if len(workflow.Actions) > 0 && len(workflow.Triggers) == 0 && !workflow.BackgroundProcessing {
 		revisions, err := ListWorkflowRevisions(ctx, workflow.ID, 2)
 		if err != nil {
 			log.Printf("[WARNING] Failed getting revisions during trigger load for workflow %s: %s", workflow.ID, err)
-		} else {
-			if len(revisions) > 0 {
-				for _, revision := range revisions {
-					if revision.ID != workflow.ID {
-						continue
-					}
-
-					if len(revision.Triggers) > 0 {
-						workflow.Triggers = revision.Triggers
-						break
-					}
-				}
-
-				//log.Printf("[INFO] Reverting to revision triggers for workflow %s from 0 triggers to %d triggers", workflow.ID, len(revisions[0].Triggers))
-				workflow.Triggers = revisions[0].Triggers
-			}
+		} else if len(revisions) > 0 && revisions[0].ID == workflow.ID && len(revisions[0].Triggers) > 0 {
+			workflow.Triggers = revisions[0].Triggers
 		}
 	}
 
@@ -3458,10 +3512,21 @@ func GetOrgStatistics(ctx context.Context, orgId string) (*ExecutionInfo, error)
 		}
 	} else {
 		key := datastore.NameKey(nameKey, strings.ToLower(orgId), nil)
-		if err := project.Dbclient.Get(ctx, key, stats); err != nil {
+		var getErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					getErr = errors.New("datastore client not initialized")
+				}
+			}()
+			if err := project.Dbclient.Get(ctx, key, stats); err != nil {
+				getErr = err
+			}
+		}()
+		if err := getErr; err != nil {
 			if strings.Contains(err.Error(), `cannot load field`) {
 				log.Printf("[INFO] Error in org stats loading (1). Migrating org to new org and user handler (3): %s", err)
-				err = nil
+				return stats, errors.New(fmt.Sprintf("Failed to load org stats (1): %v for org: %s", err, orgId))
 			} else {
 				return stats, err
 			}
@@ -3874,9 +3939,9 @@ func GetAllWorkflowsByQuery(ctx context.Context, user User, maxAmount int, curso
 		}
 
 		if len(workflow.Name) == 0 && len(workflow.Actions) <= 1 {
-			if debug {
-				log.Printf("[DEBUG] Skipping workflow '%s' (%s) for org %s because it has no name and only 1 action", workflow.Name, workflow.ID, user.ActiveOrg.Id)
-			}
+			//if debug {
+			//	log.Printf("[DEBUG] Skipping workflow '%s' (%s) for org %s because it has no name and only 1 action", workflow.Name, workflow.ID, user.ActiveOrg.Id)
+			//}
 
 			continue
 		}
@@ -3946,18 +4011,6 @@ func GetOrgByCreatorId(ctx context.Context, id string) (*Org, error) {
 		return curOrg, errors.New(fmt.Sprintf("Couldn't find creator org with ID %s", curOrg.Id))
 	}
 
-	newUsers := []User{}
-	for _, user := range curOrg.Users {
-		user.Password = ""
-		user.Session = ""
-		user.ResetReference = ""
-		user.PrivateApps = []WorkflowApp{}
-		user.VerificationToken = ""
-		user.ApiKey = ""
-		newUsers = append(newUsers, user)
-	}
-
-	curOrg.Users = newUsers
 	if len(curOrg.Tutorials) == 0 {
 		curOrg = GetTutorials(ctx, *curOrg, true)
 	}
@@ -4024,6 +4077,27 @@ func mergeDefaultAlertThresholds(thresholds []AlertThreshold, limit int64) []Ale
 	return thresholds
 }
 
+func recalculateAlertThresholds(thresholds []AlertThreshold, limit int64) []AlertThreshold {
+	for i := range thresholds {
+		thresholds[i].Count = int(float64(thresholds[i].Percentage) / 100 * float64(limit))
+		thresholds[i].Email_send = false
+	}
+
+	return mergeDefaultAlertThresholds(thresholds, limit)
+}
+
+func syncAlertThresholdsToLimits(org *Org, oldAppLimit int64, oldOnpremLimit int64) {
+	if org.SyncFeatures.AppExecutions.Limit > 0 && org.SyncFeatures.AppExecutions.Limit != oldAppLimit {
+		org.Billing.AlertThreshold = recalculateAlertThresholds(org.Billing.AlertThreshold, org.SyncFeatures.AppExecutions.Limit)
+		org.Billing.DefaultAlertsApplied = true
+	}
+
+	if org.SyncFeatures.OnpremAppExecutions.Limit > 0 && org.SyncFeatures.OnpremAppExecutions.Limit != oldOnpremLimit && isOnpremAlertEligible(org) {
+		org.Billing.OnpremAlertThreshold = recalculateAlertThresholds(org.Billing.OnpremAlertThreshold, org.SyncFeatures.OnpremAppExecutions.Limit)
+		org.Billing.DefaultOnpremAlertsApplied = true
+	}
+}
+
 func addDefaultAlertThresholds(org *Org) bool {
 	changed := false
 
@@ -4048,8 +4122,321 @@ func addDefaultAlertThresholds(org *Org) bool {
 	return changed
 }
 
+func alertThresholdCountsDrifted(thresholds []AlertThreshold, limit int64) bool {
+	for _, threshold := range thresholds {
+		if threshold.Count != int(float64(threshold.Percentage)/100*float64(limit)) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func fixDriftedAlertThresholds(org *Org) bool {
+	changed := false
+
+	limit := org.SyncFeatures.AppExecutions.Limit
+	if limit > 0 && alertThresholdCountsDrifted(org.Billing.AlertThreshold, limit) {
+		org.Billing.AlertThreshold = recalculateAlertThresholds(org.Billing.AlertThreshold, limit)
+		changed = true
+	}
+
+	onpremLimit := org.SyncFeatures.OnpremAppExecutions.Limit
+	if onpremLimit > 0 && isOnpremAlertEligible(org) && alertThresholdCountsDrifted(org.Billing.OnpremAlertThreshold, onpremLimit) {
+		org.Billing.OnpremAlertThreshold = recalculateAlertThresholds(org.Billing.OnpremAlertThreshold, onpremLimit)
+		changed = true
+	}
+
+	return changed
+}
+
 // Handles org grabbing and user / org migrations
-func GetOrg(ctx context.Context, id string) (*Org, error) {
+func getDedicatedOrgSyncFeatures(ctx context.Context, orgId string) (SyncFeatures, error) {
+	if len(orgId) != 36 {
+		return SyncFeatures{}, errors.New("invalid orgId length for sync features cache")
+	}
+
+	cacheKey := fmt.Sprintf("org_sync_features_%s", orgId)
+	cache, err := GetCache(ctx, cacheKey)
+	if err != nil {
+		return SyncFeatures{}, err
+	}
+
+	var data []byte
+	switch v := cache.(type) {
+	case []byte:
+		data = v
+	case string:
+		data = []byte(v)
+	default:
+		return SyncFeatures{}, errors.New("invalid cache format for sync features")
+	}
+
+	if len(data) == 0 {
+		return SyncFeatures{}, errors.New("empty cache payload for sync features")
+	}
+
+	var features SyncFeatures
+	if err := json.Unmarshal(data, &features); err != nil {
+		return SyncFeatures{}, err
+	}
+
+	if !hasSyncFeatureLimits(features) {
+		return SyncFeatures{}, errors.New("cached sync features is empty or missing execution limits")
+	}
+
+	return features, nil
+}
+
+func setDedicatedOrgSyncFeatures(ctx context.Context, orgId string, features SyncFeatures) error {
+	if len(orgId) != 36 {
+		return errors.New("invalid orgId length for sync features cache")
+	}
+
+	if !hasSyncFeatureLimits(features) {
+		return errors.New("refusing to cache empty sync features without execution limits")
+	}
+
+	features.Editing = false
+	data, err := json.Marshal(features)
+	if err != nil {
+		return err
+	}
+
+	cacheKey := fmt.Sprintf("org_sync_features_%s", orgId)
+	return SetCache(ctx, cacheKey, data, 10080)
+}
+
+func hasSyncFeatureLimits(sf SyncFeatures) bool {
+	return sf.AppExecutions.Limit > 0 || sf.OnpremAppExecutions.Limit > 0
+}
+
+func isNonDefaultSyncFeatures(sf SyncFeatures) bool {
+	if sf.AppExecutions.Limit > 2000 || sf.OnpremAppExecutions.Limit > 25000 {
+		return true
+	}
+	if sf.MultiEnv.Limit > 1 {
+		return true
+	}
+	if sf.MultiTenant.Limit > 3 {
+		return true
+	}
+	if sf.AnnualAppRunsGrouping.Active || sf.Branding.Active || sf.MultiRegion.Active {
+		return true
+	}
+	if sf.Webhook.Limit > 5 || sf.Schedules.Limit > 5 || sf.UserInput.Limit > 5 || sf.EmailTrigger.Limit > 5 {
+		return true
+	}
+	if sf.Workflows.Limit > 0 || sf.WorkflowExecutions.Limit > 0 || sf.Updates.Limit > 0 ||
+		sf.Notifications.Limit > 0 || sf.Autocomplete.Limit > 0 || sf.Authentication.Limit > 0 ||
+		sf.Schedule.Limit > 0 || sf.Apps.Limit > 0 || sf.ShuffleGPT.Limit > 0 ||
+		sf.AgentExecutions.Limit > 0 || sf.LLMTokens.Limit > 0 {
+		return true
+	}
+	if sf.SendMail.Limit > 0 && sf.SendMail.Limit != 100 && sf.SendMail.Limit != 1000 {
+		return true
+	}
+	if sf.SendSms.Limit > 0 && sf.SendSms.Limit != 30 && sf.SendSms.Limit != 50 {
+		return true
+	}
+	if sf.AgentTokens.Limit > 0 && sf.AgentTokens.Limit != 10000000 {
+		return true
+	}
+	return false
+}
+
+func recoverSyncDataField(incoming, existing SyncData, defaultLimit int64) SyncData {
+	if incoming.Limit <= 0 && existing.Limit > 0 {
+		incoming.Limit = existing.Limit
+		if existing.Active {
+			incoming.Active = true
+		}
+	} else if defaultLimit > 0 && incoming.Limit == defaultLimit && existing.Limit > defaultLimit {
+		incoming.Limit = existing.Limit
+		if existing.Active {
+			incoming.Active = true
+		}
+	}
+	if incoming.Type == "" && existing.Type != "" {
+		incoming.Type = existing.Type
+	}
+	if incoming.Name == "" && existing.Name != "" {
+		incoming.Name = existing.Name
+	}
+	if incoming.Description == "" && existing.Description != "" {
+		incoming.Description = existing.Description
+	}
+	if incoming.Usage == 0 && existing.Usage > 0 {
+		incoming.Usage = existing.Usage
+	}
+	if incoming.StartDate == 0 && existing.StartDate > 0 {
+		incoming.StartDate = existing.StartDate
+	}
+	if incoming.EndDate == 0 && existing.EndDate > 0 {
+		incoming.EndDate = existing.EndDate
+	}
+	if incoming.DataCollection == 0 && existing.DataCollection > 0 {
+		incoming.DataCollection = existing.DataCollection
+	}
+	return incoming
+}
+
+func mergeMissingSyncFeatures(incoming, existing SyncFeatures, intentionalEdit bool) SyncFeatures {
+	if !intentionalEdit {
+		incoming.AppExecutions = recoverSyncDataField(incoming.AppExecutions, existing.AppExecutions, 2000)
+		incoming.OnpremAppExecutions = recoverSyncDataField(incoming.OnpremAppExecutions, existing.OnpremAppExecutions, 0)
+		incoming.MultiEnv = recoverSyncDataField(incoming.MultiEnv, existing.MultiEnv, 1)
+		incoming.MultiTenant = recoverSyncDataField(incoming.MultiTenant, existing.MultiTenant, 3)
+		incoming.MultiRegion = recoverSyncDataField(incoming.MultiRegion, existing.MultiRegion, 0)
+		incoming.Webhook = recoverSyncDataField(incoming.Webhook, existing.Webhook, 0)
+		incoming.Schedules = recoverSyncDataField(incoming.Schedules, existing.Schedules, 0)
+		incoming.UserInput = recoverSyncDataField(incoming.UserInput, existing.UserInput, 0)
+		incoming.SendMail = recoverSyncDataField(incoming.SendMail, existing.SendMail, 100)
+		incoming.SendSms = recoverSyncDataField(incoming.SendSms, existing.SendSms, 30)
+		incoming.Updates = recoverSyncDataField(incoming.Updates, existing.Updates, 0)
+		incoming.EmailTrigger = recoverSyncDataField(incoming.EmailTrigger, existing.EmailTrigger, 0)
+		incoming.Notifications = recoverSyncDataField(incoming.Notifications, existing.Notifications, 0)
+		incoming.Workflows = recoverSyncDataField(incoming.Workflows, existing.Workflows, 0)
+		incoming.Autocomplete = recoverSyncDataField(incoming.Autocomplete, existing.Autocomplete, 0)
+		incoming.WorkflowExecutions = recoverSyncDataField(incoming.WorkflowExecutions, existing.WorkflowExecutions, 0)
+		incoming.Authentication = recoverSyncDataField(incoming.Authentication, existing.Authentication, 0)
+		incoming.Schedule = recoverSyncDataField(incoming.Schedule, existing.Schedule, 0)
+		incoming.Apps = recoverSyncDataField(incoming.Apps, existing.Apps, 0)
+		incoming.ShuffleGPT = recoverSyncDataField(incoming.ShuffleGPT, existing.ShuffleGPT, 0)
+		incoming.AgentExecutions = recoverSyncDataField(incoming.AgentExecutions, existing.AgentExecutions, 0)
+		incoming.AgentTokens = recoverSyncDataField(incoming.AgentTokens, existing.AgentTokens, 10000000)
+		incoming.LLMTokens = recoverSyncDataField(incoming.LLMTokens, existing.LLMTokens, 0)
+
+		if existing.AnnualAppRunsGrouping.Active && !incoming.AnnualAppRunsGrouping.Active {
+			incoming.AnnualAppRunsGrouping = existing.AnnualAppRunsGrouping
+		}
+		if existing.Branding.Active && !incoming.Branding.Active {
+			incoming.Branding = existing.Branding
+		}
+		if existing.Multiplayer.Active && !incoming.Multiplayer.Active {
+			incoming.Multiplayer = existing.Multiplayer
+		}
+	} else {
+		// Even on intentional edits, ensure AppExecutions or OnpremAppExecutions didn't accidentally zero out both
+		if incoming.AppExecutions.Limit <= 0 && incoming.OnpremAppExecutions.Limit <= 0 {
+			if existing.AppExecutions.Limit > 0 {
+				incoming.AppExecutions.Limit = existing.AppExecutions.Limit
+			}
+			if existing.OnpremAppExecutions.Limit > 0 {
+				incoming.OnpremAppExecutions.Limit = existing.OnpremAppExecutions.Limit
+			}
+		}
+	}
+
+	if len(incoming.MailSent) == 0 && len(existing.MailSent) > 0 {
+		incoming.MailSent = existing.MailSent
+	}
+	incoming.Editing = false
+	return incoming
+}
+
+var orgRecoveryLogLimiter sync.Map // key: "<action>:<orgId>" -> int64 (last logged unix timestamp)
+
+const orgRecoveryLogCooldownSec = int64(900) // 15 minutes per org+action
+
+func shouldLogOrgRecovery(orgId, action string) bool {
+	if orgId == "" {
+		return true
+	}
+	key := fmt.Sprintf("%s:%s", action, orgId)
+	now := time.Now().Unix()
+	if prev, ok := orgRecoveryLogLimiter.Load(key); ok {
+		if prevTs, ok := prev.(int64); ok && (now-prevTs) < orgRecoveryLogCooldownSec {
+			return false
+		}
+	}
+	orgRecoveryLogLimiter.Store(key, now)
+	return true
+}
+
+func resetOrgRecoveryLogLimiter() {
+	orgRecoveryLogLimiter = sync.Map{}
+}
+
+func getOrgCallerInfo() string {
+	for skip := 2; skip <= 6; skip++ {
+		pc, file, line, ok := runtime.Caller(skip)
+		if !ok {
+			break
+		}
+		fnName := "unknown"
+		if fn := runtime.FuncForPC(pc); fn != nil {
+			fnName = fn.Name()
+			if slashIdx := strings.LastIndex(fnName, "/"); slashIdx != -1 {
+				fnName = fnName[slashIdx+1:]
+			}
+			if dotIdx := strings.Index(fnName, "."); dotIdx != -1 {
+				fnName = fnName[dotIdx+1:]
+			}
+		}
+		if fnName == "RecoverAndValidateOrg" || fnName == "SetOrg" || fnName == "GetOrg" || fnName == "FixOrg" {
+			continue
+		}
+		return fmt.Sprintf("%s (%s:%d)", fnName, filepath.Base(file), line)
+	}
+	return "unknown"
+}
+
+// FixOrg ensures SyncFeatures limits are not lost due to
+// cache corruption or partial/stripped Org structs.
+func FixOrg(ctx context.Context, org Org) Org {
+	if len(org.Id) != 36 {
+		return org
+	}
+
+	// BEFORE CHECK: Does the tenant already have real/non-default limits?
+	if hasSyncFeatureLimits(org.SyncFeatures) && isNonDefaultSyncFeatures(org.SyncFeatures) {
+		_ = setDedicatedOrgSyncFeatures(ctx, org.Id, org.SyncFeatures)
+	} else {
+		// Missing or default limits: check the dedicated cache
+		cachedFeatures, err := getDedicatedOrgSyncFeatures(ctx, org.Id)
+
+		// AFTER CHECK: Verify cached data actually has limits before adopting it
+		if err == nil && hasSyncFeatureLimits(cachedFeatures) {
+			if !hasSyncFeatureLimits(org.SyncFeatures) || isNonDefaultSyncFeatures(cachedFeatures) {
+				beforeApp := org.SyncFeatures.AppExecutions.Limit
+				beforeOnprem := org.SyncFeatures.OnpremAppExecutions.Limit
+				beforeEnv := org.SyncFeatures.MultiEnv.Limit
+				beforeTenant := org.SyncFeatures.MultiTenant.Limit
+
+				merged := mergeMissingSyncFeatures(org.SyncFeatures, cachedFeatures, false)
+				changedLimits := []string{}
+				if merged.AppExecutions.Limit != beforeApp {
+					changedLimits = append(changedLimits, fmt.Sprintf("app_exec_limit:%d->%d", beforeApp, merged.AppExecutions.Limit))
+				}
+				if merged.OnpremAppExecutions.Limit != beforeOnprem {
+					changedLimits = append(changedLimits, fmt.Sprintf("onprem_exec_limit:%d->%d", beforeOnprem, merged.OnpremAppExecutions.Limit))
+				}
+				if merged.MultiEnv.Limit != beforeEnv {
+					changedLimits = append(changedLimits, fmt.Sprintf("multi_env_limit:%d->%d", beforeEnv, merged.MultiEnv.Limit))
+				}
+				if merged.MultiTenant.Limit != beforeTenant {
+					changedLimits = append(changedLimits, fmt.Sprintf("multi_tenant_limit:%d->%d", beforeTenant, merged.MultiTenant.Limit))
+				}
+				if len(changedLimits) > 0 && shouldLogOrgRecovery(org.Id, "FixOrg") {
+					log.Printf("[WARNING] [ORG_CORRUPTION_RECOVERED] action=FixOrg org_id=%s org_name=%q caller=%q why=%q restored_fields=%q app_exec_limit=\"%d->%d\" onprem_exec_limit=\"%d->%d\" multi_env_limit=\"%d->%d\" multi_tenant_limit=\"%d->%d\"",
+						org.Id, org.Name, getOrgCallerInfo(),
+						"dedicated_cache_had_higher_limits",
+						strings.Join(changedLimits, ","),
+						beforeApp, merged.AppExecutions.Limit,
+						beforeOnprem, merged.OnpremAppExecutions.Limit,
+						beforeEnv, merged.MultiEnv.Limit,
+						beforeTenant, merged.MultiTenant.Limit)
+				}
+				org.SyncFeatures = merged
+			}
+		}
+	}
+
+	return org
+}
+
+func GetOrg(ctx context.Context, id string, bypassCache ...bool) (*Org, error) {
 	if id == "public" {
 		//return &Org{}, errors.New("'public' org is used for Singul action without being logged in. Not relevant.")
 		return &Org{
@@ -4071,19 +4458,67 @@ func GetOrg(ctx context.Context, id string) (*Org, error) {
 		log.Printf("[WARNING] GetOrg ID was cleaned from '%s' to '%s' - check data source", originalId, id)
 	}
 
+	skipCache := len(bypassCache) > 0 && bypassCache[0]
+
 	nameKey := "Organizations"
 	cacheKey := fmt.Sprintf("%s_%s", nameKey, id)
 	curOrg := &Org{}
-	if project.CacheDb {
+	if !skipCache && project.CacheDb {
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
-			cacheData := []byte(cache.([]uint8))
-			err = json.Unmarshal(cacheData, curOrg)
-			if err == nil {
-				if curOrg.Id == "" {
-					return curOrg, errors.New("Org doesn't exist")
-				} else {
-					return curOrg, nil
+			var cacheData []byte
+			switch v := cache.(type) {
+			case []uint8:
+				cacheData = []byte(v)
+			case string:
+				cacheData = []byte(v)
+			}
+			if len(cacheData) > 0 {
+				err = json.Unmarshal(cacheData, curOrg)
+				if err == nil {
+					if curOrg.Id == "" {
+						return curOrg, errors.New("Org doesn't exist")
+					}
+					beforeApp := curOrg.SyncFeatures.AppExecutions.Limit
+					beforeOnprem := curOrg.SyncFeatures.OnpremAppExecutions.Limit
+					*curOrg = FixOrg(ctx, *curOrg)
+					cacheHealed := curOrg.SyncFeatures.AppExecutions.Limit != beforeApp || curOrg.SyncFeatures.OnpremAppExecutions.Limit != beforeOnprem
+
+					// Heal uninitialized default limits in cache (e.g. legacy sub-orgs with 0 limits) so they don't look corrupt
+					if !hasSyncFeatureLimits(curOrg.SyncFeatures) {
+						curOrg.SyncFeatures.AppExecutions.Limit = 2000
+						curOrg.SyncFeatures.AppExecutions.Active = true
+						if curOrg.SyncFeatures.MultiEnv.Limit <= 0 {
+							curOrg.SyncFeatures.MultiEnv.Limit = 1
+						}
+						if curOrg.SyncFeatures.MultiTenant.Limit <= 0 {
+							curOrg.SyncFeatures.MultiTenant.Limit = 3
+						}
+						cacheHealed = true
+					}
+
+					// Only bypass cache to DB if critical identity or membership fields are genuinely missing in cache
+					bypassReasons := []string{}
+					if len(curOrg.Users) == 0 {
+						bypassReasons = append(bypassReasons, "cached_users_empty")
+					}
+					if strings.TrimSpace(curOrg.Name) == "" {
+						bypassReasons = append(bypassReasons, "cached_name_empty")
+					}
+					if len(bypassReasons) == 0 {
+						if cacheHealed {
+							if healedBytes, mErr := json.Marshal(curOrg); mErr == nil {
+								_ = SetCache(ctx, cacheKey, healedBytes, 1440)
+							}
+						}
+						return curOrg, nil
+					}
+					if shouldLogOrgRecovery(id, "GetOrg_CacheBypass") {
+						log.Printf("[WARNING] [ORG_CORRUPTION_RECOVERED] action=GetOrg_CacheBypass org_id=%s org_name=%q caller=%q why=%q cached_users=%d cached_app_exec_limit=%d cached_onprem_exec_limit=%d",
+							id, curOrg.Name, getOrgCallerInfo(), strings.Join(bypassReasons, ","),
+							len(curOrg.Users), curOrg.SyncFeatures.AppExecutions.Limit, curOrg.SyncFeatures.OnpremAppExecutions.Limit)
+					}
+					curOrg = &Org{}
 				}
 			}
 		} else {
@@ -4145,18 +4580,18 @@ func GetOrg(ctx context.Context, id string) (*Org, error) {
 				log.Printf("[WARNING] Error in org loading (4), but returning without warning: %s", err)
 				err = nil
 			} else {
-				if strings.Contains(err.Error(), `no such entity`) && project.CacheDb {
-					neworg, err := json.Marshal(curOrg)
-					if err != nil {
-						return &Org{}, err
+				if strings.Contains(err.Error(), `no such entity`) && project.CacheDb && !skipCache {
+					neworg, marshalErr := json.Marshal(curOrg)
+					if marshalErr != nil {
+						return &Org{}, marshalErr
 					}
 
 					// Set cache for it
-					err = SetCache(ctx, cacheKey, neworg, 30)
-					if err != nil {
-						log.Printf("[ERROR] Failed updating org cache (3): %s", err)
+					cacheErr := SetCache(ctx, cacheKey, neworg, 30)
+					if cacheErr != nil {
+						log.Printf("[ERROR] Failed updating org cache (3): %s", cacheErr)
 					}
-				} else {
+				} else if !strings.Contains(err.Error(), `no such entity`) {
 					log.Printf("[ERROR] Problem in org loading (2) for %s: %s", key, err)
 				}
 
@@ -4172,20 +4607,8 @@ func GetOrg(ctx context.Context, id string) (*Org, error) {
 		//return curOrg, errors.New(fmt.Sprintf("Couldn't find org with ID '%s'", curOrg.Id))
 	}
 
-	newUsers := []User{}
-	for _, user := range curOrg.Users {
-		user.Password = ""
-		user.Session = ""
-		user.ResetReference = ""
-		user.PrivateApps = []WorkflowApp{}
-		user.VerificationToken = ""
-		user.ApiKey = ""
-		newUsers = append(newUsers, user)
-	}
-
-	curOrg.Users = newUsers
-	if len(curOrg.Tutorials) == 0 {
-		curOrg = GetTutorials(ctx, *curOrg, true)
+	if len(curOrg.Tutorials) == 0 && !skipCache {
+		curOrg = GetTutorials(ctx, *curOrg, false)
 	}
 
 	// Making sure to skip old irrelevant priorities
@@ -4246,7 +4669,21 @@ func GetOrg(ctx context.Context, id string) (*Org, error) {
 	}
 
 	curOrg.Priorities = newPriorities
-	if project.CacheDb {
+	if !skipCache {
+		*curOrg = FixOrg(ctx, *curOrg)
+		if !hasSyncFeatureLimits(curOrg.SyncFeatures) {
+			curOrg.SyncFeatures.AppExecutions.Limit = 2000
+			curOrg.SyncFeatures.AppExecutions.Active = true
+			if curOrg.SyncFeatures.MultiEnv.Limit <= 0 {
+				curOrg.SyncFeatures.MultiEnv.Limit = 1
+			}
+			if curOrg.SyncFeatures.MultiTenant.Limit <= 0 {
+				curOrg.SyncFeatures.MultiTenant.Limit = 3
+			}
+		}
+	}
+
+	if project.CacheDb && !skipCache {
 		neworg, err := json.Marshal(curOrg)
 		if err != nil {
 			log.Printf("[ERROR] Failed marshalling org for cache: %s", err)
@@ -4745,107 +5182,575 @@ func GetUsersByOrg(ctx context.Context, orgId string) ([]User, error) {
 	return users, nil
 }
 
-func SetOrg(ctx context.Context, data Org, id string) error {
-	if len(id) == 0 {
-		return errors.New(fmt.Sprintf("No ID provided for org %s", data.Name))
-	}
-
-	if len(data.Users) == 0 {
-		// Where do users go sometimes? wtf.
-		if project.Environment == "cloud" {
-			orgUsers, err := GetUsersByOrg(ctx, id)
-			if err != nil {
-				log.Printf("[ERROR] Error loading users during org autocorrecting: %s", err)
-			}
-
-			if len(orgUsers) > 0 {
-				usersOrg, err := GetOrg(ctx, data.Id)
-				if err != nil {
-					log.Printf("[ERROR] Error loading users during org autocorrecting: %s", err)
-				}
-
-				if len(usersOrg.Users) == len(orgUsers) {
-					data.Users = usersOrg.Users
-				} else {
-					log.Printf("[ERROR] Using actual Users[], this might cause roles issue")
-					data.Users = orgUsers
-				}
-
-				log.Printf("[ERROR] Found 0 users for org %s. Autocorrected it to %d (reloaded). FIX: Why did the org LOSE users?", data.Id, len(orgUsers))
-			}
-		}
-
-		if len(data.Users) == 0 {
-			return errors.New("Not allowed to update an org without any users in the organization. Need AT LEAST one user to update")
+func countValidUsers(users []User) int {
+	count := 0
+	for _, u := range users {
+		if len(strings.TrimSpace(u.Id)) > 0 || len(strings.TrimSpace(u.Username)) > 0 || len(strings.TrimSpace(u.GeneratedUsername)) > 0 {
+			count++
 		}
 	}
+	return count
+}
 
-	if id != data.Id && len(data.Id) > 0 {
-		log.Printf("[ERROR] Org ID mismatch: %s != %s. Resetting ID", id, data.Id)
-		id = data.Id
+func isOrgNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return msg == "Org doesn't exist" || strings.Contains(msg, "no such entity")
+}
+
+// RecoverAndValidateOrg performs systematic diffing and recovery across all Org fields and sub-structs.
+// If too much data was lost (corrupted update), it HARD FAILS and blocks the write entirely.
+func RecoverAndValidateOrg(ctx context.Context, data Org, id string) (outOrg Org, retErr error) {
+	callerInfo := getOrgCallerInfo()
+	var diffSummary string
+	orgNameForLog := data.Name
+
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("hard-fail: recovered from unexpected panic in RecoverAndValidateOrg for org '%s': %v", id, r)
+			log.Printf("[CRITICAL] %v\nStack: %s", retErr, string(runtimeDebug.Stack()))
+		}
+		if retErr != nil {
+			if diffSummary != "" {
+				log.Printf("[ERROR] [ORG_CORRUPTION_BLOCKED] org_id=%s org_name=%q caller=%q err=%q %s",
+					id, orgNameForLog, callerInfo, retErr.Error(), diffSummary)
+			} else {
+				log.Printf("[ERROR] [ORG_CORRUPTION_BLOCKED] org_id=%s org_name=%q caller=%q err=%q",
+					id, orgNameForLog, callerInfo, retErr.Error())
+			}
+		}
+	}()
+
+	// -----------------------------------------------------------------
+	// 1. STRICT 36-CHAR UUID CHECK (NO STRIPPING ALLOWED)
+	// -----------------------------------------------------------------
+	if len(id) != 36 {
+		return data, fmt.Errorf("hard-fail: tenant ID '%s' must be exactly 36 characters (UUID required, got %d)", id, len(id))
+	}
+	if _, err := uuid.FromString(id); err != nil {
+		return data, fmt.Errorf("hard-fail: tenant ID '%s' is not a valid UUID: %w", id, err)
 	}
 
+	// 2. Diff incoming payload data.Id vs parameter id
+	if len(data.Id) > 0 && data.Id != id {
+		return data, fmt.Errorf("hard-fail: ID mismatch! Payload data.Id ('%s') != parameter ID ('%s'). Cross-tenant update blocked", data.Id, id)
+	}
 	data.Id = id
-	if len(data.Name) == 0 {
-		data.Name = "tmp"
 
-		if len(data.Org) > 0 {
+	// -----------------------------------------------------------------
+	// 3. FETCH DB GROUND TRUTH (Bypass Cache) & DIFF DB ID
+	// -----------------------------------------------------------------
+	existingOrg, err := GetOrg(ctx, id, true)
+	if err != nil && !isOrgNotFoundErr(err) {
+		// Transient DB error: try cache fallback before proceeding so we don't mistakenly treat existing org as new
+		if cachedOrg, cacheErr := GetOrg(ctx, id, false); cacheErr == nil && cachedOrg != nil && len(cachedOrg.Id) > 0 {
+			existingOrg = cachedOrg
+			err = nil
+		}
+	}
+
+	isExisting := (err == nil && existingOrg != nil && len(existingOrg.Id) > 0)
+	if isExisting && existingOrg.Id != id {
+		return data, fmt.Errorf("hard-fail: database entity ID mismatch! Database returned '%s' for target ID '%s'", existingOrg.Id, id)
+	}
+
+	intentionalFeaturesEdit := data.SyncFeatures.Editing
+	data.SyncFeatures.Editing = false
+
+	// For brand-new tenants, enforce baseline invariants
+	if !isExisting {
+		if len(data.Name) == 0 && len(data.Org) > 0 {
 			data.Name = data.Org
+		}
+		data.Name = strings.TrimSpace(data.Name)
+		if data.Name == "" || data.Name == "tmp" {
+			return data, fmt.Errorf("hard-fail: new tenant '%s' cannot have an empty or 'tmp' name", id)
+		}
+		if len(data.Org) == 0 {
+			data.Org = data.Name
+		}
+		if len(data.ManagerOrgs) == 0 && len(data.CreatorOrg) > 0 {
+			data.ManagerOrgs = []OrgMini{{Id: data.CreatorOrg}}
+		}
+		if len(data.Users) == 0 {
+			if orgUsers, uErr := GetUsersByOrg(ctx, id); uErr == nil && len(orgUsers) > 0 {
+				data.Users = orgUsers
+			}
+		}
+		data.Users = SanitizeOrgUsers(data.Users)
+		if countValidUsers(data.Users) == 0 {
+			return data, fmt.Errorf("hard-fail: new tenant '%s' must have at least one valid user", id)
+		}
+		if data.SyncFeatures.AppExecutions.Limit <= 0 {
+			data.SyncFeatures.AppExecutions.Limit = 2000
+			data.SyncFeatures.AppExecutions.Active = true
+		}
+		if data.SyncFeatures.MultiEnv.Limit <= 0 {
+			data.SyncFeatures.MultiEnv.Limit = 1
+		}
+		if data.SyncFeatures.MultiTenant.Limit <= 0 {
+			data.SyncFeatures.MultiTenant.Limit = 3
+		}
+		now := int64(time.Now().Unix())
+		if data.Created == 0 {
+			data.Created = now
+		}
+		data.Edited = now
+		return data, nil
+	}
+
+	// -----------------------------------------------------------------
+	// 4. DETECT LOST SECTIONS ACROSS ALL SUB-SYSTEMS
+	// -----------------------------------------------------------------
+	lostSections := []string{}
+
+	// A. Name & Identity
+	cleanName := strings.TrimSpace(data.Name)
+	if (cleanName == "" || cleanName == "tmp") && (existingOrg.Name != "" && existingOrg.Name != "tmp") {
+		lostSections = append(lostSections, "Name")
+	}
+
+	// B. Users
+	incomingValidUsers := countValidUsers(data.Users)
+	existingValidUsers := countValidUsers(existingOrg.Users)
+	if existingValidUsers > 0 && incomingValidUsers == 0 {
+		lostSections = append(lostSections, "Users")
+	}
+
+	// C. SyncFeatures / Execution Limits
+	existingHasCustomFeatures := isNonDefaultSyncFeatures(existingOrg.SyncFeatures)
+	incomingHasCustomFeatures := isNonDefaultSyncFeatures(data.SyncFeatures)
+	incomingMissingLimits := !hasSyncFeatureLimits(data.SyncFeatures) && hasSyncFeatureLimits(existingOrg.SyncFeatures)
+	appLimitDropped := existingOrg.SyncFeatures.AppExecutions.Limit > 2000 && data.SyncFeatures.AppExecutions.Limit <= 2000
+	onpremLimitDropped := existingOrg.SyncFeatures.OnpremAppExecutions.Limit > 0 && data.SyncFeatures.OnpremAppExecutions.Limit <= 0
+	if !intentionalFeaturesEdit && (incomingMissingLimits || appLimitDropped || onpremLimitDropped || (existingHasCustomFeatures && !incomingHasCustomFeatures)) {
+		lostSections = append(lostSections, "SyncFeatures/Limits")
+	}
+
+	// D. Subscriptions & Licensing
+	existingHasLicense := len(existingOrg.Subscriptions) > 0 || existingOrg.Licensed
+	incomingHasLicense := len(data.Subscriptions) > 0 || data.Licensed
+	if existingHasLicense && !incomingHasLicense {
+		lostSections = append(lostSections, "Subscriptions/License")
+	}
+
+	// E. Billing
+	existingHasBilling := len(existingOrg.Billing.AlertThreshold) > 0 ||
+		len(existingOrg.Billing.OnpremAlertThreshold) > 0 ||
+		existingOrg.Billing.InternalAppRunsHardLimit > 0 ||
+		existingOrg.Billing.AppRunsHardLimit > 0 ||
+		existingOrg.Billing.Email != ""
+	incomingHasBilling := len(data.Billing.AlertThreshold) > 0 ||
+		len(data.Billing.OnpremAlertThreshold) > 0 ||
+		data.Billing.InternalAppRunsHardLimit > 0 ||
+		data.Billing.AppRunsHardLimit > 0 ||
+		data.Billing.Email != "" ||
+		data.Billing.DefaultAlertsApplied ||
+		data.Billing.DefaultOnpremAlertsApplied
+	if existingHasBilling && !incomingHasBilling {
+		lostSections = append(lostSections, "Billing")
+	}
+
+	// F. SSOConfig
+	existingHasSSO := existingOrg.SSOConfig != (SSOConfig{})
+	incomingHasSSO := data.SSOConfig != (SSOConfig{}) && data.SSOConfig.OpenIdClientId != "CLEANED"
+	if existingHasSSO && data.SSOConfig == (SSOConfig{}) {
+		lostSections = append(lostSections, "SSOConfig")
+	}
+
+	// G. SyncConfig
+	existingHasSyncConfig := existingOrg.SyncConfig != (SyncConfig{})
+	if existingHasSyncConfig && data.SyncConfig == (SyncConfig{}) {
+		lostSections = append(lostSections, "SyncConfig")
+	}
+
+	// H. Defaults
+	existingHasDefaults := existingOrg.Defaults != (Defaults{})
+	if existingHasDefaults && data.Defaults == (Defaults{}) {
+		lostSections = append(lostSections, "Defaults")
+	}
+
+	// I. ActiveApps (only count as lost section if slice is nil or dropped >1 apps at once)
+	if len(existingOrg.ActiveApps) > 0 && (data.ActiveApps == nil || (len(existingOrg.ActiveApps) > 1 && len(data.ActiveApps) == 0)) {
+		lostSections = append(lostSections, "ActiveApps")
+	}
+
+	// J. ChildOrgs (count as lost if existing org had child orgs and incoming dropped all of them)
+	if len(existingOrg.ChildOrgs) > 0 && len(data.ChildOrgs) == 0 {
+		lostSections = append(lostSections, "ChildOrgs")
+	}
+
+	// -----------------------------------------------------------------
+	// 5. HARD-FAIL GATES: REFUSE TO UPDATE IF TOO MUCH DATA WAS LOST
+	// -----------------------------------------------------------------
+	if existingOrg.Name != "" {
+		orgNameForLog = existingOrg.Name
+	}
+	diffSummary = fmt.Sprintf("why=%q lost_count=%d missing_sections=%q name=%q->%q users=%d->%d app_exec_limit=%d->%d onprem_exec_limit=%d->%d subs=%d->%d licensed=%t->%t creator_org=%q region=%q",
+		"missing_sections:"+strings.Join(lostSections, ","),
+		len(lostSections), strings.Join(lostSections, ","),
+		existingOrg.Name, data.Name,
+		existingValidUsers, incomingValidUsers,
+		existingOrg.SyncFeatures.AppExecutions.Limit, data.SyncFeatures.AppExecutions.Limit,
+		existingOrg.SyncFeatures.OnpremAppExecutions.Limit, data.SyncFeatures.OnpremAppExecutions.Limit,
+		len(existingOrg.Subscriptions), len(data.Subscriptions),
+		existingOrg.Licensed, data.Licensed,
+		existingOrg.CreatorOrg, existingOrg.Region)
+
+	if len(lostSections) >= 3 {
+		return data, fmt.Errorf("hard-fail: SetOrg rejected for '%s' (%s). Corrupted update detected (lost %d critical sections: [%s])",
+			id, existingOrg.Name, len(lostSections), strings.Join(lostSections, ", "))
+	}
+
+	if ArrayContains(lostSections, "Users") && ArrayContains(lostSections, "SyncFeatures/Limits") {
+		return data, fmt.Errorf("hard-fail: SetOrg rejected for '%s' (%s). Both Users and Execution Limits dropped simultaneously", id, existingOrg.Name)
+	}
+	if ArrayContains(lostSections, "Users") && ArrayContains(lostSections, "Subscriptions/License") {
+		return data, fmt.Errorf("hard-fail: SetOrg rejected for '%s' (%s). Both Users and Subscriptions dropped simultaneously", id, existingOrg.Name)
+	}
+	if ArrayContains(lostSections, "SyncFeatures/Limits") && ArrayContains(lostSections, "Subscriptions/License") {
+		return data, fmt.Errorf("hard-fail: SetOrg rejected for '%s' (%s). Both Execution Limits and Subscriptions dropped simultaneously", id, existingOrg.Name)
+	}
+
+	if len(lostSections) > 0 && shouldLogOrgRecovery(id, "SetOrg_DBRecovery") {
+		log.Printf("[WARNING] [ORG_CORRUPTION_RECOVERED] action=SetOrg_DBRecovery org_id=%s org_name=%q caller=%q %s",
+			id, existingOrg.Name, callerInfo, diffSummary)
+	}
+
+	// -----------------------------------------------------------------
+	// 6. RECOVER ALL RELEVANT STRUCT FIELDS AND SUB-STRUCTS
+	// -----------------------------------------------------------------
+	// Top-level identity & metadata
+	if cleanName == "" || cleanName == "tmp" {
+		data.Name = existingOrg.Name
+		data.Org = existingOrg.Org
+	} else if len(data.Org) == 0 {
+		if len(existingOrg.Org) > 0 {
+			data.Org = existingOrg.Org
 		} else {
 			data.Org = data.Name
 		}
 	}
+	if data.Description == "" && existingOrg.Description != "" {
+		data.Description = existingOrg.Description
+	}
+	if data.CompanyType == "" && existingOrg.CompanyType != "" {
+		data.CompanyType = existingOrg.CompanyType
+	}
+	if data.Image == "" && existingOrg.Image != "" {
+		data.Image = existingOrg.Image
+	}
+	if data.Role == "" && existingOrg.Role != "" {
+		data.Role = existingOrg.Role
+	}
+	if len(data.Roles) == 0 && len(existingOrg.Roles) > 0 {
+		data.Roles = existingOrg.Roles
+	}
+	if !data.CloudSync && existingOrg.CloudSync {
+		data.CloudSync = existingOrg.CloudSync
+	}
 
-	if len(data.ManagerOrgs) == 0 && len(data.CreatorOrg) > 0 {
-		data.ManagerOrgs = []OrgMini{
-			OrgMini{
-				Id: data.CreatorOrg,
-			},
+	// Users Recovery
+	if incomingValidUsers == 0 {
+		if existingValidUsers > 0 {
+			log.Printf("[WARNING] SetOrg: Recovered %d users for org %s from existing DB record", len(existingOrg.Users), id)
+			data.Users = existingOrg.Users
+		} else if orgUsers, uErr := GetUsersByOrg(ctx, id); uErr == nil && len(orgUsers) > 0 {
+			log.Printf("[WARNING] SetOrg: Recovered %d users for org %s from GetUsersByOrg", len(orgUsers), id)
+			data.Users = orgUsers
+		}
+	}
+	data.Users = SanitizeOrgUsers(data.Users)
+
+	// SyncFeatures (All sub-structs recovered field-by-field)
+	data.SyncFeatures = mergeMissingSyncFeatures(data.SyncFeatures, existingOrg.SyncFeatures, intentionalFeaturesEdit)
+	if !intentionalFeaturesEdit && !isNonDefaultSyncFeatures(data.SyncFeatures) {
+		if cachedFeatures, cErr := getDedicatedOrgSyncFeatures(ctx, id); cErr == nil && hasSyncFeatureLimits(cachedFeatures) && isNonDefaultSyncFeatures(cachedFeatures) {
+			data.SyncFeatures = mergeMissingSyncFeatures(data.SyncFeatures, cachedFeatures, false)
 		}
 	}
 
-	nameKey := "Organizations"
-	timeNow := int64(time.Now().Unix())
+	// Subscriptions & Licensing
+	if len(data.Subscriptions) == 0 && len(existingOrg.Subscriptions) > 0 {
+		data.Subscriptions = existingOrg.Subscriptions
+	}
+	if existingOrg.Licensed && !data.Licensed {
+		data.Licensed = true
+	}
+	if data.SubscriptionUserId == "" && existingOrg.SubscriptionUserId != "" {
+		data.SubscriptionUserId = existingOrg.SubscriptionUserId
+	}
+	if existingOrg.EulaSigned && !data.EulaSigned {
+		data.EulaSigned = true
+	}
+	if data.EulaSignedBy == "" && existingOrg.EulaSignedBy != "" {
+		data.EulaSignedBy = existingOrg.EulaSignedBy
+	}
+
+	// Billing (Field-by-field)
+	if data.Billing.InternalAppRunsHardLimit == 0 && existingOrg.Billing.InternalAppRunsHardLimit > 0 {
+		data.Billing.InternalAppRunsHardLimit = existingOrg.Billing.InternalAppRunsHardLimit
+	}
+	if data.Billing.AppRunsHardLimit == 0 && existingOrg.Billing.AppRunsHardLimit > 0 {
+		data.Billing.AppRunsHardLimit = existingOrg.Billing.AppRunsHardLimit
+	}
+	if len(data.Billing.AlertThreshold) == 0 && len(existingOrg.Billing.AlertThreshold) > 0 {
+		data.Billing.AlertThreshold = existingOrg.Billing.AlertThreshold
+	}
+	if len(data.Billing.OnpremAlertThreshold) == 0 && len(existingOrg.Billing.OnpremAlertThreshold) > 0 {
+		data.Billing.OnpremAlertThreshold = existingOrg.Billing.OnpremAlertThreshold
+	}
+	if data.Billing.Email == "" && existingOrg.Billing.Email != "" {
+		data.Billing.Email = existingOrg.Billing.Email
+	}
+	if data.Billing.Consultation == (Consultation{}) && existingOrg.Billing.Consultation != (Consultation{}) {
+		data.Billing.Consultation = existingOrg.Billing.Consultation
+	}
+	if existingOrg.Billing.DefaultAlertsApplied && !data.Billing.DefaultAlertsApplied {
+		data.Billing.DefaultAlertsApplied = true
+	}
+	if existingOrg.Billing.DefaultOnpremAlertsApplied && !data.Billing.DefaultOnpremAlertsApplied {
+		data.Billing.DefaultOnpremAlertsApplied = true
+	}
+
+	// SSOConfig (Field-by-field + "CLEANED" protection)
+	if data.SSOConfig == (SSOConfig{}) && existingHasSSO {
+		data.SSOConfig = existingOrg.SSOConfig
+	} else {
+		if (data.SSOConfig.OpenIdClientId == "" || data.SSOConfig.OpenIdClientId == "CLEANED") && existingOrg.SSOConfig.OpenIdClientId != "" && existingOrg.SSOConfig.OpenIdClientId != "CLEANED" {
+			data.SSOConfig.OpenIdClientId = existingOrg.SSOConfig.OpenIdClientId
+		}
+		if (data.SSOConfig.OpenIdClientSecret == "" || data.SSOConfig.OpenIdClientSecret == "CLEANED") && existingOrg.SSOConfig.OpenIdClientSecret != "" && existingOrg.SSOConfig.OpenIdClientSecret != "CLEANED" {
+			data.SSOConfig.OpenIdClientSecret = existingOrg.SSOConfig.OpenIdClientSecret
+		}
+		if data.SSOConfig.SSOEntrypoint == "" && existingOrg.SSOConfig.SSOEntrypoint != "" {
+			data.SSOConfig.SSOEntrypoint = existingOrg.SSOConfig.SSOEntrypoint
+		}
+		if data.SSOConfig.SSOCertificate == "" && data.SSOConfig.SSOLongCertificate == "" {
+			if existingOrg.SSOConfig.SSOCertificate != "" {
+				data.SSOConfig.SSOCertificate = existingOrg.SSOConfig.SSOCertificate
+			}
+			if existingOrg.SSOConfig.SSOLongCertificate != "" {
+				data.SSOConfig.SSOLongCertificate = existingOrg.SSOConfig.SSOLongCertificate
+				data.SSOConfig.SSOCertificateHash = existingOrg.SSOConfig.SSOCertificateHash
+			}
+		}
+		if data.SSOConfig.OpenIdAuthorization == "" && existingOrg.SSOConfig.OpenIdAuthorization != "" {
+			data.SSOConfig.OpenIdAuthorization = existingOrg.SSOConfig.OpenIdAuthorization
+		}
+		if data.SSOConfig.OpenIdToken == "" && existingOrg.SSOConfig.OpenIdToken != "" {
+			data.SSOConfig.OpenIdToken = existingOrg.SSOConfig.OpenIdToken
+		}
+	}
+	_ = incomingHasSSO
+
+	// SyncConfig (Field-by-field)
+	if data.SyncConfig == (SyncConfig{}) && existingHasSyncConfig {
+		data.SyncConfig = existingOrg.SyncConfig
+	} else {
+		if data.SyncConfig.URL == "" && existingOrg.SyncConfig.URL != "" {
+			data.SyncConfig.URL = existingOrg.SyncConfig.URL
+		}
+		if data.SyncConfig.Interval == 0 && existingOrg.SyncConfig.Interval > 0 {
+			data.SyncConfig.Interval = existingOrg.SyncConfig.Interval
+		}
+		if data.SyncConfig.Apikey == "" && existingOrg.SyncConfig.Apikey != "" {
+			data.SyncConfig.Apikey = existingOrg.SyncConfig.Apikey
+		}
+		if data.SyncConfig.Source == "" && existingOrg.SyncConfig.Source != "" {
+			data.SyncConfig.Source = existingOrg.SyncConfig.Source
+		}
+		if data.SyncConfig.WorkflowBackupUpdated == 0 && existingOrg.SyncConfig.WorkflowBackupUpdated > 0 {
+			data.SyncConfig.WorkflowBackupUpdated = existingOrg.SyncConfig.WorkflowBackupUpdated
+			data.SyncConfig.WorkflowBackup = existingOrg.SyncConfig.WorkflowBackup
+		}
+		if data.SyncConfig.AppBackupUpdated == 0 && existingOrg.SyncConfig.AppBackupUpdated > 0 {
+			data.SyncConfig.AppBackupUpdated = existingOrg.SyncConfig.AppBackupUpdated
+			data.SyncConfig.AppBackup = existingOrg.SyncConfig.AppBackup
+		}
+		if data.SyncConfig.AiCloudSyncUpdated == 0 && existingOrg.SyncConfig.AiCloudSyncUpdated > 0 {
+			data.SyncConfig.AiCloudSyncUpdated = existingOrg.SyncConfig.AiCloudSyncUpdated
+			data.SyncConfig.AiCloudSync = existingOrg.SyncConfig.AiCloudSync
+		}
+	}
+
+	// Defaults (Field-by-field)
+	if data.Defaults == (Defaults{}) && existingHasDefaults {
+		data.Defaults = existingOrg.Defaults
+	} else {
+		if data.Defaults.AppDownloadRepo == "" && existingOrg.Defaults.AppDownloadRepo != "" {
+			data.Defaults.AppDownloadRepo = existingOrg.Defaults.AppDownloadRepo
+		}
+		if data.Defaults.AppDownloadBranch == "" && existingOrg.Defaults.AppDownloadBranch != "" {
+			data.Defaults.AppDownloadBranch = existingOrg.Defaults.AppDownloadBranch
+		}
+		if data.Defaults.WorkflowDownloadRepo == "" && existingOrg.Defaults.WorkflowDownloadRepo != "" {
+			data.Defaults.WorkflowDownloadRepo = existingOrg.Defaults.WorkflowDownloadRepo
+		}
+		if data.Defaults.WorkflowDownloadBranch == "" && existingOrg.Defaults.WorkflowDownloadBranch != "" {
+			data.Defaults.WorkflowDownloadBranch = existingOrg.Defaults.WorkflowDownloadBranch
+		}
+		if data.Defaults.NotificationWorkflow == "" && existingOrg.Defaults.NotificationWorkflow != "" {
+			data.Defaults.NotificationWorkflow = existingOrg.Defaults.NotificationWorkflow
+		}
+		if data.Defaults.DocumentationReference == "" && existingOrg.Defaults.DocumentationReference != "" {
+			data.Defaults.DocumentationReference = existingOrg.Defaults.DocumentationReference
+		}
+		if data.Defaults.WorkflowUploadRepo == "" && existingOrg.Defaults.WorkflowUploadRepo != "" {
+			data.Defaults.WorkflowUploadRepo = existingOrg.Defaults.WorkflowUploadRepo
+		}
+		if data.Defaults.WorkflowUploadBranch == "" && existingOrg.Defaults.WorkflowUploadBranch != "" {
+			data.Defaults.WorkflowUploadBranch = existingOrg.Defaults.WorkflowUploadBranch
+		}
+		if data.Defaults.WorkflowUploadUsername == "" && existingOrg.Defaults.WorkflowUploadUsername != "" {
+			data.Defaults.WorkflowUploadUsername = existingOrg.Defaults.WorkflowUploadUsername
+		}
+		if data.Defaults.WorkflowUploadToken == "" && existingOrg.Defaults.WorkflowUploadToken != "" {
+			data.Defaults.WorkflowUploadToken = existingOrg.Defaults.WorkflowUploadToken
+		}
+		if data.Defaults.KmsId == "" && existingOrg.Defaults.KmsId != "" {
+			data.Defaults.KmsId = existingOrg.Defaults.KmsId
+		}
+		if existingOrg.Defaults.TokensEncrypted && !data.Defaults.TokensEncrypted {
+			data.Defaults.TokensEncrypted = true
+		}
+	}
+
+	// Branding (Field-by-field)
+	if data.Branding == (OrgBranding{}) && existingOrg.Branding != (OrgBranding{}) {
+		data.Branding = existingOrg.Branding
+	} else {
+		if data.Branding.HomeUrl == "" && existingOrg.Branding.HomeUrl != "" {
+			data.Branding.HomeUrl = existingOrg.Branding.HomeUrl
+		}
+		if data.Branding.Theme == "" && existingOrg.Branding.Theme != "" {
+			data.Branding.Theme = existingOrg.Branding.Theme
+		}
+		if data.Branding.DocumentationLink == "" && existingOrg.Branding.DocumentationLink != "" {
+			data.Branding.DocumentationLink = existingOrg.Branding.DocumentationLink
+		}
+		if data.Branding.SupportEmail == "" && existingOrg.Branding.SupportEmail != "" {
+			data.Branding.SupportEmail = existingOrg.Branding.SupportEmail
+		}
+		if data.Branding.LogoutUrl == "" && existingOrg.Branding.LogoutUrl != "" {
+			data.Branding.LogoutUrl = existingOrg.Branding.LogoutUrl
+		}
+		if data.Branding.BrandColor == "" && existingOrg.Branding.BrandColor != "" {
+			data.Branding.BrandColor = existingOrg.Branding.BrandColor
+		}
+		if data.Branding.BrandName == "" && existingOrg.Branding.BrandName != "" {
+			data.Branding.BrandName = existingOrg.Branding.BrandName
+		}
+	}
+
+	// ActiveApps & ChildOrgs & Hierarchy
+	if len(existingOrg.ActiveApps) > 0 && (data.ActiveApps == nil || (len(existingOrg.ActiveApps) > 1 && len(data.ActiveApps) == 0)) {
+		data.ActiveApps = existingOrg.ActiveApps
+	}
+	if len(existingOrg.ChildOrgs) > 0 && len(data.ChildOrgs) == 0 {
+		data.ChildOrgs = existingOrg.ChildOrgs
+	}
+	if data.CreatorOrg == "" && existingOrg.CreatorOrg != "" {
+		data.CreatorOrg = existingOrg.CreatorOrg
+	}
+	if len(data.ManagerOrgs) == 0 {
+		if len(existingOrg.ManagerOrgs) > 0 {
+			data.ManagerOrgs = existingOrg.ManagerOrgs
+		} else if len(data.CreatorOrg) > 0 {
+			data.ManagerOrgs = []OrgMini{{Id: data.CreatorOrg}}
+		}
+	}
+	if data.CreatorId == "" && existingOrg.CreatorId != "" {
+		data.CreatorId = existingOrg.CreatorId
+	}
+	if data.Region == "" && existingOrg.Region != "" {
+		data.Region = existingOrg.Region
+	}
+	if data.RegionUrl == "" && existingOrg.RegionUrl != "" {
+		data.RegionUrl = existingOrg.RegionUrl
+	}
+	if data.PartnerInfo == (PartnerInfo{}) && existingOrg.PartnerInfo != (PartnerInfo{}) {
+		data.PartnerInfo = existingOrg.PartnerInfo
+	}
+	if data.LeadInfo == (LeadInfo{}) && existingOrg.LeadInfo != (LeadInfo{}) {
+		data.LeadInfo = existingOrg.LeadInfo
+	}
+	if data.SyncUsage == (SyncUsage{}) && existingOrg.SyncUsage != (SyncUsage{}) {
+		data.SyncUsage = existingOrg.SyncUsage
+	}
+	if data.SecurityFramework == (Categories{}) && existingOrg.SecurityFramework != (Categories{}) {
+		data.SecurityFramework = existingOrg.SecurityFramework
+	}
+	if data.OrgAuth.Token == "" && existingOrg.OrgAuth.Token != "" {
+		data.OrgAuth = existingOrg.OrgAuth
+	}
+	if len(data.Invites) == 0 && len(existingOrg.Invites) > 0 {
+		data.Invites = existingOrg.Invites
+	}
+	if len(data.Interests) == 0 && len(existingOrg.Interests) > 0 {
+		data.Interests = existingOrg.Interests
+	}
+	if len(data.Priorities) == 0 && len(existingOrg.Priorities) > 0 {
+		data.Priorities = existingOrg.Priorities
+	}
+	if data.MainPriority == "" && existingOrg.MainPriority != "" {
+		data.MainPriority = existingOrg.MainPriority
+	}
+	if len(data.Tutorials) == 0 && len(existingOrg.Tutorials) > 0 {
+		data.Tutorials = existingOrg.Tutorials
+	}
+	if existingOrg.OldOrg && !data.OldOrg {
+		data.OldOrg = true
+	}
+	if existingOrg.Created > 0 {
+		data.Created = existingOrg.Created
+	}
+
+	// -----------------------------------------------------------------
+	// 7. FINAL HARD GATE: ZERO COMPROMISE ON CORRUPT ORGS
+	// -----------------------------------------------------------------
+	if countValidUsers(data.Users) == 0 {
+		return data, fmt.Errorf("hard-fail: org '%s' has 0 valid users after recovery", id)
+	}
+	data.Name = strings.TrimSpace(data.Name)
+	if data.Name == "" || (data.Name == "tmp" && existingOrg.Name != "tmp") {
+		return data, fmt.Errorf("hard-fail: org '%s' has invalid name ('%s') after recovery", id, data.Name)
+	}
+	if len(data.Org) == 0 {
+		data.Org = data.Name
+	}
+
+	now := int64(time.Now().Unix())
 	if data.Created == 0 {
-		data.Created = timeNow
+		data.Created = now
 	}
+	data.Edited = now
 
-	data.Edited = timeNow
-	newUsers := []User{}
-	for _, user := range data.Users {
-		user.Password = ""
-		user.Session = ""
-		user.ApiKey = ""
-		user.PrivateApps = []WorkflowApp{}
-		user.MFA = MFAInfo{}
-		user.Authentication = []UserAuth{}
+	return data, nil
+}
 
-		user.PublicProfile = PublicProfile{}
-		user.LoginInfo = []LoginInfo{}
-		user.PersonalInfo = PersonalInfo{}
-
-		//user.Orgs = []string{}
-
-		newUsers = append(newUsers, user)
+func SetOrg(ctx context.Context, data Org, id string) error {
+	validatedData, err := RecoverAndValidateOrg(ctx, data, id)
+	if err != nil {
+		return err
 	}
+	data = validatedData
 
-	data.Users = newUsers
+	nameKey := "Organizations"
 	if len(data.Tutorials) == 0 {
 		data = *GetTutorials(ctx, data, false)
 	}
 
-	if len(data.Users) == 0 {
-		return errors.New("Not allowed to update an org without any users in the organization. Add at least one user to update")
+	b, err := json.Marshal(data)
+	if err != nil {
+		log.Printf("[WARNING] Failed marshalling %s - %s: %s", id, nameKey, err)
+		return err
 	}
 
 	// clear session_token and API_token for user
 	if project.DbType == "opensearch" {
-		b, err := json.Marshal(data)
-		if err != nil {
-			log.Printf("[WARNING] Failed marshalling %s - %s: %s", id, nameKey, err)
-			return err
-		}
-
 		err = indexEs(ctx, nameKey, id, b)
 		if err != nil {
 			return err
@@ -4871,27 +5776,13 @@ func SetOrg(ctx context.Context, data Org, id string) error {
 		}
 	}
 
+	if hasSyncFeatureLimits(data.SyncFeatures) {
+		_ = setDedicatedOrgSyncFeatures(ctx, id, data.SyncFeatures)
+	}
+
 	if project.CacheDb {
-		newUsers := []User{}
-		for _, user := range data.Users {
-			user.Password = ""
-			user.Session = ""
-			user.ResetReference = ""
-			user.PrivateApps = []WorkflowApp{}
-			user.VerificationToken = ""
-			newUsers = append(newUsers, user)
-		}
-
-		data.Users = newUsers
-
-		neworg, err := json.Marshal(data)
-		if err != nil {
-			log.Printf("[WARNING] Failed marshalling in setorg: %s", err)
-			return nil
-		}
-
 		cacheKey := fmt.Sprintf("%s_%s", nameKey, id)
-		err = SetCache(ctx, cacheKey, neworg, 1440)
+		err = SetCache(ctx, cacheKey, b, 1440)
 		if err != nil {
 			log.Printf("[WARNING] Failed setting cache for org '%s': %s", cacheKey, err)
 		}
@@ -4921,10 +5812,20 @@ func DeleteKey(ctx context.Context, entity string, value string, orgIdList ...st
 		cacheData := &CacheKeyData{}
 		cache, err := GetCache(ctx, fmt.Sprintf("%s_%s", entity, value))
 		if err == nil {
-			err = json.Unmarshal([]byte(cache.([]uint8)), cacheData)
+			if cacheBytes, ok := cacheBytesFromInterface(cache); ok {
+				err = json.Unmarshal(cacheBytes, cacheData)
+			} else {
+				err = errors.New("invalid cache bytes")
+			}
 		}
-		if err == nil && len(cacheData.Category) > 0 && len(orgId) > 0 {
-			cacheKey := fmt.Sprintf("%s_%s_%s_%s", entity, "", orgId, cacheData.Category)
+		targetOrg := orgId
+		if len(targetOrg) == 0 && len(cacheData.OrgId) > 0 {
+			targetOrg = cacheData.OrgId
+		}
+		if err == nil && len(cacheData.Key) > 0 && len(targetOrg) > 0 {
+			removeOrgCacheKeysFromListCache(ctx, targetOrg, cacheData.Category, []string{cacheData.Key})
+		} else if len(targetOrg) > 0 {
+			cacheKey := fmt.Sprintf("%s_%s_%s_%s", entity, "", targetOrg, normalizeOrgCacheCategory(cacheData.Category))
 			DeleteCache(ctx, cacheKey)
 			DeleteCache(ctx, fmt.Sprintf("%s_50", cacheKey))
 			DeleteCache(ctx, fmt.Sprintf("%s_100", cacheKey))
@@ -4937,15 +5838,10 @@ func DeleteKey(ctx context.Context, entity string, value string, orgIdList ...st
 		DeleteCache(ctx, fmt.Sprintf("%s_%s_workflows", "", orgId))
 	}
 
-	if entity == "notifications" {
+	if entity == "notifications" && len(value) > 0 {
 		notification, err := GetNotification(ctx, value)
-		if err == nil {
-			if len(notification.OrgId) > 0 {
-				DeleteCache(ctx, fmt.Sprintf("notifications_%s", notification.OrgId))
-			}
-			if len(notification.UserId) > 0 {
-				DeleteCache(ctx, fmt.Sprintf("notifications_%s", notification.UserId))
-			}
+		if err == nil && notification != nil {
+			removeNotificationFromCache(ctx, *notification)
 		} else if len(orgId) > 0 {
 			DeleteCache(ctx, fmt.Sprintf("notifications_%s", orgId))
 		}
@@ -5109,6 +6005,131 @@ func SetApikey(ctx context.Context, Userdata User) error {
 	return nil
 }
 
+func hybridDeviceDocID(orgId, userId string) string {
+	return fmt.Sprintf("%s_%s", strings.TrimSpace(orgId), strings.TrimSpace(userId))
+}
+
+// SetHybridUserDevices persists hybrid device registrations for an on-prem user scoped to a Cloud Sync org.
+func SetHybridUserDevices(ctx context.Context, record HybridUserDevices) error {
+	nameKey := "hybrid_devices"
+	id := hybridDeviceDocID(record.OrgID, record.UserID)
+	if len(record.ID) == 0 {
+		record.ID = id
+	}
+
+	if project.DbType == "opensearch" {
+		data, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		return indexEs(ctx, nameKey, id, data)
+	}
+
+	k := datastore.NameKey(nameKey, id, nil)
+	_, err := project.Dbclient.Put(ctx, k, &record)
+	return err
+}
+
+// GetHybridUserDevices loads hybrid device registrations for an on-prem user scoped to a Cloud Sync org.
+func GetHybridUserDevices(ctx context.Context, orgId, userId string) (HybridUserDevices, error) {
+	nameKey := "hybrid_devices"
+	id := hybridDeviceDocID(orgId, userId)
+	rec := HybridUserDevices{
+		ID:     id,
+		OrgID:  strings.TrimSpace(orgId),
+		UserID: strings.TrimSpace(userId),
+	}
+
+	if project.DbType == "opensearch" {
+		resp, err := project.Es.Document.Get(ctx, opensearchapi.DocumentGetReq{
+			Index:      strings.ToLower(GetESIndexPrefix(nameKey)),
+			DocumentID: id,
+		})
+		if err != nil {
+			return rec, err
+		}
+		res := resp.Inspect().Response
+		defer res.Body.Close()
+		if res.StatusCode == 404 {
+			return rec, errDeviceNotFound
+		}
+		if err := json.NewDecoder(res.Body).Decode(&struct {
+			Source *HybridUserDevices `json:"_source"`
+		}{Source: &rec}); err != nil {
+			return rec, err
+		}
+		return rec, nil
+	}
+
+	k := datastore.NameKey(nameKey, id, nil)
+	if err := project.Dbclient.Get(ctx, k, &rec); err != nil {
+		return rec, err
+	}
+	return rec, nil
+}
+
+// SetDeviceWebhookIndex persists a hashed mobile device webhook lookup record.
+func SetDeviceWebhookIndex(ctx context.Context, record DeviceWebhookIndex) error {
+	nameKey := "device_webhook"
+	if project.DbType == "opensearch" {
+		data, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		return indexEs(ctx, nameKey, record.ID, data)
+	}
+
+	k := datastore.NameKey(nameKey, record.ID, nil)
+	_, err := project.Dbclient.Put(ctx, k, &record)
+	return err
+}
+
+// GetDeviceWebhookIndex retrieves a hashed mobile device webhook lookup record.
+func GetDeviceWebhookIndex(ctx context.Context, tokenHash string) (DeviceWebhookIndex, error) {
+	nameKey := "device_webhook"
+	rec := DeviceWebhookIndex{ID: tokenHash}
+	if project.DbType == "opensearch" {
+		resp, err := project.Es.Document.Get(ctx, opensearchapi.DocumentGetReq{
+			Index:      strings.ToLower(GetESIndexPrefix(nameKey)),
+			DocumentID: tokenHash,
+		})
+		if err != nil {
+			return rec, err
+		}
+		res := resp.Inspect().Response
+		defer res.Body.Close()
+		if res.StatusCode == 404 {
+			return rec, errors.New("webhook not found")
+		}
+		if err := json.NewDecoder(res.Body).Decode(&struct {
+			Source *DeviceWebhookIndex `json:"_source"`
+		}{Source: &rec}); err != nil {
+			return rec, err
+		}
+		return rec, nil
+	}
+
+	k := datastore.NameKey(nameKey, tokenHash, nil)
+	if err := project.Dbclient.Get(ctx, k, &rec); err != nil {
+		return rec, err
+	}
+	return rec, nil
+}
+
+// DeleteDeviceWebhookIndex removes a hashed mobile device webhook lookup record.
+func DeleteDeviceWebhookIndex(ctx context.Context, tokenHash string) error {
+	if len(strings.TrimSpace(tokenHash)) == 0 {
+		return nil
+	}
+	nameKey := "device_webhook"
+	if project.DbType == "opensearch" {
+		return DeleteKey(ctx, nameKey, tokenHash)
+	}
+
+	k := datastore.NameKey(nameKey, tokenHash, nil)
+	return project.Dbclient.Delete(ctx, k)
+}
+
 func SetOpenApiDatastore(ctx context.Context, id string, openapi ParsedOpenApi) error {
 	nameKey := "openapi3"
 	if project.DbType == "opensearch" {
@@ -5173,6 +6194,10 @@ func GetOpenApiDatastore(ctx context.Context, id string) (ParsedOpenApi, error) 
 
 	if strings.HasSuffix(id, ".") {
 		id = id[:len(id)-1]
+	}
+
+	if body, ok := getLocalAppSpec(id); ok {
+		return ParsedOpenApi{Body: body, ID: id, Success: true}, nil
 	}
 
 	if len(id) > 32 {
@@ -6148,7 +7173,7 @@ func SetUser(ctx context.Context, user *User, updateOrg bool) error {
 	}
 
 	if project.CacheDb {
-		cacheKey := fmt.Sprintf("user_%s", parsedKey)
+		cacheKey := fmt.Sprintf("user_%s", strings.ToLower(parsedKey))
 
 		err = SetCache(ctx, cacheKey, data, 1440)
 		if err != nil {
@@ -6184,9 +7209,11 @@ func DeleteUsersAccount(ctx context.Context, user *User) error {
 			newUsers = append(newUsers, orgUser)
 		}
 		org.Users = newUsers
-		err = SetOrg(ctx, *org, org.Id)
-		if err != nil {
-			log.Printf("[WARNING] Failed setting org %s (1)", orgId)
+		if len(org.Users) > 0 {
+			err = SetOrg(ctx, *org, org.Id)
+			if err != nil {
+				log.Printf("[WARNING] Failed setting org %s (1)", orgId)
+			}
 		}
 	}
 
@@ -6429,6 +7456,40 @@ func getDatastoreClient(ctx context.Context, projectID string) (datastore.Client
 	return *client, nil
 }
 
+// SanitizeOrgUser returns a strictly whitelisted copy of a User suitable for embedding
+// inside Org.Users. User-specific or nested structs (Devices, PersonalInfo, MFA,
+// Authentication, PrivateApps, LoginInfo, PublicProfile, SSOInfos, tokens, etc.) are
+// stripped so Org records never leak personal/device secrets or break Datastore loading
+// when User sub-structs evolve.
+func SanitizeOrgUser(user User) User {
+	return User{
+		Id:                user.Id,
+		Username:          user.Username,
+		GeneratedUsername: user.GeneratedUsername,
+		Role:              user.Role,
+		Roles:             user.Roles,
+		Active:            user.Active,
+		Verified:          user.Verified,
+		SupportAccess:     user.SupportAccess,
+		CreationTime:      user.CreationTime,
+		LoginType:         user.LoginType,
+		ProvisionedByOrg:  user.ProvisionedByOrg,
+		ActiveOrg: OrgMini{
+			Id:   user.ActiveOrg.Id,
+			Name: user.ActiveOrg.Name,
+			Role: user.ActiveOrg.Role,
+		},
+	}
+}
+
+func SanitizeOrgUsers(users []User) []User {
+	newUsers := make([]User, 0, len(users))
+	for _, user := range users {
+		newUsers = append(newUsers, SanitizeOrgUser(user))
+	}
+	return newUsers
+}
+
 func fixUserOrg(ctx context.Context, user *User) *User {
 	// Made it background due to potential timeouts if this is
 	// used in API calls
@@ -6446,11 +7507,7 @@ func fixUserOrg(ctx context.Context, user *User) *User {
 		user.Orgs = append(user.Orgs, user.ActiveOrg.Id)
 	}
 
-	innerUser := *user
-	innerUser.PrivateApps = []WorkflowApp{}
-	innerUser.Authentication = []UserAuth{}
-	innerUser.Password = ""
-	innerUser.Session = ""
+	innerUser := SanitizeOrgUser(*user)
 
 	// Might be vulnerable to timing attacks.
 	for _, orgId := range user.Orgs {
@@ -6478,10 +7535,16 @@ func fixUserOrg(ctx context.Context, user *User) *User {
 				}
 			}
 
+			sanitizedForOrg := innerUser
 			if userFound {
-				org.Users[orgIndex] = innerUser
+				// Preserve per-org role if this org is not the user's currently active org
+				if orgId != user.ActiveOrg.Id && len(org.Users[orgIndex].Role) > 0 {
+					sanitizedForOrg.Role = org.Users[orgIndex].Role
+					sanitizedForOrg.Roles = org.Users[orgIndex].Roles
+				}
+				org.Users[orgIndex] = sanitizedForOrg
 			} else if !user.SupportAccess {
-				org.Users = append(org.Users, innerUser)
+				org.Users = append(org.Users, sanitizedForOrg)
 			} else {
 				log.Printf("[DEBUG] Skipping org.Users update for support user %s (%s) in org %s — not an official member", user.Username, user.Id, orgId)
 				return
@@ -9286,6 +10349,7 @@ func SetWorkflowRevision(ctx context.Context, workflow Workflow) error {
 		// Actively used keys
 		DeleteCache(ctx, fmt.Sprintf("%s_%s_2", nameKey, workflow.ID))
 		DeleteCache(ctx, fmt.Sprintf("%s_%s_50", nameKey, workflow.ID))
+		DeleteCache(ctx, fmt.Sprintf("%s_%s_100", nameKey, workflow.ID))
 	}
 
 	return nil
@@ -10336,7 +11400,9 @@ func GetSessionNew(ctx context.Context, sessionId string) (User, error) {
 			cacheData := []byte(cache.([]uint8))
 			err = json.Unmarshal(cacheData, &user)
 			if err == nil && len(user.Id) > 0 {
-
+				if freshUser, uErr := GetUser(ctx, user.Id); uErr == nil && freshUser != nil && len(freshUser.Id) > 0 {
+					return *freshUser, nil
+				}
 				return *user, nil
 			} else {
 				log.Printf("[WARNING] Bad cache for %s: %s", sessionId, err)
@@ -10496,8 +11562,12 @@ func GetApikey(ctx context.Context, apikey string) (User, error) {
 			"from": 0,
 			"size": 1000,
 			"query": map[string]interface{}{
-				"match": map[string]interface{}{
-					"apikey": apikey,
+				"bool": map[string]interface{}{
+					"should": []map[string]interface{}{
+						{"match": map[string]interface{}{"apikey": apikey}},
+						{"match": map[string]interface{}{"rollover_apikey": apikey}},
+					},
+					"minimum_should_match": 1,
 				},
 			},
 		}
@@ -10562,7 +11632,7 @@ func GetApikey(ctx context.Context, apikey string) (User, error) {
 
 		users = []User{}
 		for _, hit := range wrapped.Hits.Hits {
-			if hit.Source.ApiKey != apikey {
+			if hit.Source.ApiKey != apikey && hit.Source.RolloverApiKey != apikey {
 				continue
 			}
 
@@ -10576,6 +11646,16 @@ func GetApikey(ctx context.Context, apikey string) (User, error) {
 			if !strings.Contains(err.Error(), `cannot load field`) {
 				log.Printf("[WARNING] Error getting apikey: %s", err)
 				//return User{}, err
+			}
+		}
+
+		if len(users) == 0 {
+			rq := datastore.NewQuery(nameKey).Filter("rollover_apikey =", apikey).Limit(1)
+			_, err := project.Dbclient.GetAll(ctx, rq, &users)
+			if err != nil && len(users) == 0 {
+				if !strings.Contains(err.Error(), `cannot load field`) {
+					log.Printf("[WARNING] Error getting rollover apikey: %s", err)
+				}
 			}
 		}
 	}
@@ -10800,10 +11880,146 @@ func GetPipeline(ctx context.Context, triggerId string) (*Pipeline, error) {
 	return pipeline, nil
 }
 
+const defaultNotificationLimit = 100
+const notificationCacheTTLMinutes int32 = 30
+
+func cacheBytesFromInterface(cache interface{}) ([]byte, bool) {
+	switch v := cache.(type) {
+	case []uint8:
+		return []byte(v), true
+	case string:
+		return []byte(v), true
+	default:
+		return nil, false
+	}
+}
+
+func upsertNotificationInListCache(ctx context.Context, cacheKey string, notification Notification) {
+	if !project.CacheDb || len(cacheKey) == 0 || len(notification.Id) == 0 {
+		return
+	}
+
+	cache, err := GetCache(ctx, cacheKey)
+	if err != nil {
+		return
+	}
+
+	cacheData, ok := cacheBytesFromInterface(cache)
+	if !ok {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	var notifications []Notification
+	if err := json.Unmarshal(cacheData, &notifications); err != nil {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	updated := false
+	for i := range notifications {
+		if notifications[i].Id == notification.Id {
+			notifications[i] = notification
+			updated = true
+			break
+		}
+	}
+
+	if !updated {
+		notifications = append([]Notification{notification}, notifications...)
+	}
+
+	sort.Slice(notifications, func(i, j int) bool {
+		return notifications[i].UpdatedAt > notifications[j].UpdatedAt
+	})
+
+	if len(notifications) > defaultNotificationLimit {
+		notifications = notifications[:defaultNotificationLimit]
+	}
+
+	data, err := json.Marshal(notifications)
+	if err != nil {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	if err := SetCache(ctx, cacheKey, data, notificationCacheTTLMinutes); err != nil {
+		DeleteCache(ctx, cacheKey)
+	}
+}
+
+func removeNotificationFromListCache(ctx context.Context, cacheKey string, notificationId string) {
+	if !project.CacheDb || len(cacheKey) == 0 || len(notificationId) == 0 {
+		return
+	}
+
+	cache, err := GetCache(ctx, cacheKey)
+	if err != nil {
+		return
+	}
+
+	cacheData, ok := cacheBytesFromInterface(cache)
+	if !ok {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	var notifications []Notification
+	if err := json.Unmarshal(cacheData, &notifications); err != nil {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	filtered := make([]Notification, 0, len(notifications))
+	for _, n := range notifications {
+		if n.Id != notificationId {
+			filtered = append(filtered, n)
+		}
+	}
+
+	data, err := json.Marshal(filtered)
+	if err != nil {
+		DeleteCache(ctx, cacheKey)
+		return
+	}
+
+	if err := SetCache(ctx, cacheKey, data, notificationCacheTTLMinutes); err != nil {
+		DeleteCache(ctx, cacheKey)
+	}
+}
+
+func removeNotificationFromCache(ctx context.Context, notification Notification) {
+	nameKey := "notifications"
+	if len(notification.Id) > 0 {
+		DeleteCache(ctx, fmt.Sprintf("%s_%s", nameKey, notification.Id))
+	}
+	if notification.Personal {
+		if len(strings.TrimSpace(notification.UserId)) > 0 {
+			removeNotificationFromListCache(ctx, fmt.Sprintf("%s_%s", nameKey, strings.TrimSpace(notification.UserId)), notification.Id)
+		}
+		return
+	}
+	if len(strings.TrimSpace(notification.OrgId)) > 0 {
+		removeNotificationFromListCache(ctx, fmt.Sprintf("%s_%s", nameKey, strings.TrimSpace(notification.OrgId)), notification.Id)
+	}
+}
+
 func GetNotification(ctx context.Context, id string) (*Notification, error) {
 	nameKey := "notifications"
 
 	cacheKey := fmt.Sprintf("%s_%s", nameKey, id)
+	if project.CacheDb {
+		cache, err := GetCache(ctx, cacheKey)
+		if err == nil {
+			if cacheData, ok := cacheBytesFromInterface(cache); ok {
+				curFile := &Notification{}
+				if err := json.Unmarshal(cacheData, curFile); err == nil && len(curFile.Id) > 0 {
+					return curFile, nil
+				}
+			}
+		}
+	}
+
 	curFile := &Notification{}
 	if project.DbType == "opensearch" {
 		//log.Printf("GETTING ES USER %s",
@@ -10840,6 +12056,12 @@ func GetNotification(ctx context.Context, id string) (*Notification, error) {
 			return &Notification{}, err
 		}
 
+	}
+
+	if project.CacheDb && len(curFile.Id) > 0 {
+		if data, err := json.Marshal(curFile); err == nil {
+			_ = SetCache(ctx, cacheKey, data, notificationCacheTTLMinutes)
+		}
 	}
 
 	return curFile, nil
@@ -10987,13 +12209,22 @@ func SetNotification(ctx context.Context, notification Notification) error {
 		}
 	}
 
-	if len(notification.OrgId) > 0 {
-		cacheKey := fmt.Sprintf("%s_%s", nameKey, notification.OrgId)
-		DeleteCache(ctx, cacheKey)
+	if project.CacheDb && len(notification.Id) > 0 {
+		if data, err := json.Marshal(notification); err == nil {
+			_ = SetCache(ctx, fmt.Sprintf("%s_%s", nameKey, notification.Id), data, notificationCacheTTLMinutes)
+		}
 	}
-	if len(notification.UserId) > 0 {
-		cacheKey := fmt.Sprintf("%s_%s", nameKey, notification.UserId)
-		DeleteCache(ctx, cacheKey)
+
+	if notification.Personal {
+		userId := strings.TrimSpace(notification.UserId)
+		if len(userId) > 0 {
+			cacheKey := fmt.Sprintf("%s_%s", nameKey, userId)
+			upsertNotificationInListCache(ctx, cacheKey, notification)
+		}
+	} else if len(strings.TrimSpace(notification.OrgId)) > 0 {
+		orgId := strings.TrimSpace(notification.OrgId)
+		cacheKey := fmt.Sprintf("%s_%s", nameKey, orgId)
+		upsertNotificationInListCache(ctx, cacheKey, notification)
 	}
 
 	return nil
@@ -11206,10 +12437,11 @@ func GetOrgNotifications(ctx context.Context, orgId string) ([]Notification, err
 	if project.CacheDb {
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
-			cacheData := []byte(cache.([]uint8))
-			err = json.Unmarshal(cacheData, &notifications)
-			if err == nil {
-				return notifications, nil
+			if cacheData, ok := cacheBytesFromInterface(cache); ok {
+				err = json.Unmarshal(cacheData, &notifications)
+				if err == nil {
+					return notifications, nil
+				}
 			}
 		} else {
 			//log.Printf("[DEBUG] Failed getting cache for org: %s", err)
@@ -11309,24 +12541,13 @@ func GetOrgNotifications(ctx context.Context, orgId string) ([]Notification, err
 		}
 
 	} else {
-		q := datastore.NewQuery(nameKey).Filter("org_id =", orgId).Order("-updated_at").Limit(250)
+		q := datastore.NewQuery(nameKey).Filter("org_id =", orgId).Order("-updated_at").Limit(defaultNotificationLimit)
 		_, err := project.Dbclient.GetAll(ctx, q, &notifications)
 
 		if err != nil && len(notifications) == 0 {
-			data, err := json.Marshal(notifications)
-			if err != nil {
-				log.Printf("[ERROR] Failed marshalling notification cache (2): %s", err)
-				return notifications, nil
-			}
-
-			err = SetCache(ctx, cacheKey, data, 5)
-			if err != nil {
-				log.Printf("[ERROR] Failed updating notification cache (2): %s", err)
-			}
-
 			if strings.Contains(fmt.Sprintf("%s", err), "ResourceExhausted") {
 				q = q.Limit(50)
-				_, err := project.Dbclient.GetAll(ctx, q, &notifications)
+				_, err = project.Dbclient.GetAll(ctx, q, &notifications)
 				if err != nil && len(notifications) == 0 {
 					return notifications, err
 				}
@@ -11335,8 +12556,8 @@ func GetOrgNotifications(ctx context.Context, orgId string) ([]Notification, err
 			} else if strings.Contains(fmt.Sprintf("%s", err), "no matching index found") || strings.Contains(fmt.Sprintf("%s", err), "not ready to serve") {
 				log.Printf("[ERROR] Failed loading notifications based on index: %s", err)
 
-				q := datastore.NewQuery(nameKey).Filter("org_id =", orgId).Limit(199)
-				_, err := project.Dbclient.GetAll(ctx, q, &notifications)
+				q := datastore.NewQuery(nameKey).Filter("org_id =", orgId).Limit(defaultNotificationLimit)
+				_, err = project.Dbclient.GetAll(ctx, q, &notifications)
 				if err != nil && len(notifications) == 0 {
 					if !strings.Contains(err.Error(), `cannot load field`) {
 						return notifications, err
@@ -11347,6 +12568,15 @@ func GetOrgNotifications(ctx context.Context, orgId string) ([]Notification, err
 				return notifications, err
 			}
 		}
+
+		filtered := []Notification{}
+		for _, notification := range notifications {
+			if notification.Personal {
+				continue
+			}
+			filtered = append(filtered, notification)
+		}
+		notifications = filtered
 	}
 
 	if project.CacheDb {
@@ -11356,10 +12586,7 @@ func GetOrgNotifications(ctx context.Context, orgId string) ([]Notification, err
 			return notifications, nil
 		}
 
-		// Set it low, because Notifications are very often being set
-		// in certain cases. This means lowering this, will increase cache util
-		// while not clearing it on every SetNotification()
-		err = SetCache(ctx, cacheKey, data, 5)
+		err = SetCache(ctx, cacheKey, data, notificationCacheTTLMinutes)
 		if err != nil {
 			log.Printf("[WARNING] Failed updating notification cache: %s", err)
 		}
@@ -11372,25 +12599,33 @@ func GetUserNotifications(ctx context.Context, userId string) ([]Notification, e
 	var notifications []Notification
 
 	nameKey := "notifications"
+	cacheKey := fmt.Sprintf("%s_%s", nameKey, userId)
+	if project.CacheDb {
+		cache, err := GetCache(ctx, cacheKey)
+		if err == nil {
+			if cacheData, ok := cacheBytesFromInterface(cache); ok {
+				err = json.Unmarshal(cacheData, &notifications)
+				if err == nil {
+					return notifications, nil
+				}
+			}
+		}
+	}
+
 	if project.DbType == "opensearch" {
 		var buf bytes.Buffer
 		query := map[string]interface{}{
 			"from": 0,
 			"size": 1000,
+			"sort": map[string]interface{}{
+				"updated_at": map[string]interface{}{
+					"order":         "desc",
+					"unmapped_type": "long",
+				},
+			},
 			"query": map[string]interface{}{
-				"bool": map[string]interface{}{
-					"must": []map[string]interface{}{
-						map[string]interface{}{
-							"match": map[string]interface{}{
-								"user_id": userId,
-							},
-						},
-						map[string]interface{}{
-							"match": map[string]interface{}{
-								"read": false,
-							},
-						},
-					},
+				"match": map[string]interface{}{
+					"user_id": userId,
 				},
 			},
 		}
@@ -11437,14 +12672,17 @@ func GetUserNotifications(ctx context.Context, userId string) ([]Notification, e
 			}
 		}
 
-		if res.StatusCode != 200 && res.StatusCode != 201 {
-			return notifications, errors.New(fmt.Sprintf("Bad statuscode: %d", res.StatusCode))
-
-		}
-
 		respBody, err := ioutil.ReadAll(res.Body)
 		if err != nil {
 			return notifications, err
+		}
+
+		if res.StatusCode == 400 {
+			return notifications, nil
+		}
+
+		if res.StatusCode != 200 && res.StatusCode != 201 {
+			return notifications, errors.New(fmt.Sprintf("Bad statuscode: %d", res.StatusCode))
 		}
 
 		wrapped := NotificationSearchWrapper{}
@@ -11463,12 +12701,12 @@ func GetUserNotifications(ctx context.Context, userId string) ([]Notification, e
 		}
 
 	} else {
-		q := datastore.NewQuery(nameKey).Filter("user_id =", userId).Limit(25)
+		q := datastore.NewQuery(nameKey).Filter("user_id =", userId).Limit(defaultNotificationLimit)
 
 		_, err := project.Dbclient.GetAll(ctx, q, &notifications)
 		if err != nil && len(notifications) == 0 {
 			if strings.Contains(fmt.Sprintf("%s", err), "ResourceExhausted") {
-				q = q.Limit(10)
+				q = q.Limit(50)
 				_, err := project.Dbclient.GetAll(ctx, q, &notifications)
 				if err != nil && len(notifications) == 0 {
 					return notifications, err
@@ -11477,6 +12715,16 @@ func GetUserNotifications(ctx context.Context, userId string) ([]Notification, e
 				log.Printf("[INFO] Failed loading SOME notifications - skipping: %s", err)
 			} else {
 				return notifications, err
+			}
+		}
+	}
+
+	if project.CacheDb {
+		data, err := json.Marshal(notifications)
+		if err == nil {
+			err = SetCache(ctx, cacheKey, data, notificationCacheTTLMinutes)
+			if err != nil {
+				log.Printf("[WARNING] Failed updating user notification cache: %s", err)
 			}
 		}
 	}
@@ -12048,9 +13296,13 @@ func DeleteKeys(ctx context.Context, entity string, value []string) error {
 		// This especially prominent for custom "Datastore" keys
 		keys := []*datastore.Key{}
 		for _, item := range value {
+			DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, item))
+			DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, strings.ToLower(item)))
 			keys = append(keys, datastore.NameKey(entity, strings.ToLower(item), nil))
 			keys = append(keys, datastore.NameKey(entity, item, nil))
 			if len(item) > 127 {
+				DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, item[:127]))
+				DeleteCache(ctx, fmt.Sprintf("%s_%s", entity, strings.ToLower(item[:127])))
 				keys = append(keys, datastore.NameKey(entity, strings.ToLower(item[:127]), nil))
 			}
 		}
@@ -13872,10 +15124,14 @@ func GetDatastoreCategoryConfig(ctx context.Context, orgId, category string) (*D
 	if project.CacheDb {
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
-			cacheData := []byte(cache.([]uint8))
-			err = json.Unmarshal(cacheData, &categoryData)
-			if err == nil {
-				return categoryData, nil
+			if cacheData, ok := cacheBytesFromInterface(cache); ok {
+				err = json.Unmarshal(cacheData, &categoryData)
+				if err == nil {
+					if categoryData.Id == "__none__" {
+						return &DatastoreCategoryUpdate{}, fmt.Errorf("No category found for org %s and category %s", orgId, category)
+					}
+					return categoryData, nil
+				}
 			}
 		}
 	}
@@ -13903,6 +15159,9 @@ func GetDatastoreCategoryConfig(ctx context.Context, orgId, category string) (*D
 		res := resp.Inspect().Response
 		defer res.Body.Close()
 		if res.StatusCode == 404 {
+			if project.CacheDb {
+				_ = SetCache(ctx, cacheKey, []byte(`{"id":"__none__"}`), 60)
+			}
 			return categoryData, errors.New("Key doesn't exist")
 		}
 
@@ -13927,12 +15186,18 @@ func GetDatastoreCategoryConfig(ctx context.Context, orgId, category string) (*D
 				log.Printf("[ERROR] Error in cache key loading. Migrating org cache to new handler (3): %s", err)
 				err = nil
 			} else {
+				if err == datastore.ErrNoSuchEntity && project.CacheDb {
+					_ = SetCache(ctx, cacheKey, []byte(`{"id":"__none__"}`), 60)
+				}
 				return categoryData, fmt.Errorf("Error getting datastore category config for org %s and category '%s': %w", orgId, category, err)
 			}
 		}
 	}
 
 	if len(categoryData.Id) == 0 {
+		if project.CacheDb {
+			_ = SetCache(ctx, cacheKey, []byte(`{"id":"__none__"}`), 60)
+		}
 		return categoryData, fmt.Errorf("No category found for org %s and category %s", orgId, category)
 	}
 
@@ -14019,6 +15284,192 @@ func SetDatastoreCategoryConfig(ctx context.Context, category DatastoreCategoryU
 	return nil
 }
 
+const orgCacheListTTLMinutes int32 = 30
+
+func normalizeOrgCacheCategory(category string) string {
+	category = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(category)), " ", "_")
+	if category == "default" {
+		return ""
+	}
+	return category
+}
+
+type orgCacheListTarget struct {
+	key   string
+	limit int
+}
+
+func getOrgCacheListCacheKeys(orgId, category string) []orgCacheListTarget {
+	category = normalizeOrgCacheCategory(category)
+	baseKey := fmt.Sprintf("org_cache__%s_%s", orgId, category)
+	return []orgCacheListTarget{
+		{key: baseKey, limit: 1000},
+		{key: fmt.Sprintf("%s_50", baseKey), limit: 50},
+		{key: fmt.Sprintf("%s_100", baseKey), limit: 100},
+		{key: fmt.Sprintf("%s_1000", baseKey), limit: 1000},
+	}
+}
+
+func upsertOrgCacheKeysInListCache(ctx context.Context, orgId string, category string, updatedKeys []CacheKeyData) {
+	if !project.CacheDb || len(orgId) == 0 || len(updatedKeys) == 0 {
+		return
+	}
+
+	category = normalizeOrgCacheCategory(category)
+	cleanKeys := make([]CacheKeyData, 0, len(updatedKeys))
+	suborgBuckets := map[string][]CacheKeyData{}
+
+	for _, k := range updatedKeys {
+		if len(k.Key) == 0 {
+			continue
+		}
+		k.Category = normalizeOrgCacheCategory(k.Category)
+		if k.Category != category {
+			continue
+		}
+		k.Encrypted = false
+		k.Existed = false
+		k.Changed = false
+		cleanKeys = append(cleanKeys, k)
+
+		for _, suborg := range k.SuborgDistribution {
+			suborg = strings.TrimSpace(suborg)
+			if len(suborg) == 0 || suborg == orgId {
+				continue
+			}
+			subCopy := k
+			subCopy.PublicAuthorization = ""
+			subCopy.SuborgDistribution = []string{suborg}
+			suborgBuckets[suborg] = append(suborgBuckets[suborg], subCopy)
+		}
+	}
+
+	if len(cleanKeys) == 0 {
+		return
+	}
+
+	for _, target := range getOrgCacheListCacheKeys(orgId, category) {
+		cache, err := GetCache(ctx, target.key)
+		if err != nil {
+			continue
+		}
+
+		cacheBytes, ok := cacheBytesFromInterface(cache)
+		if !ok {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		var cacheReturn CacheReturn
+		if err := json.Unmarshal(cacheBytes, &cacheReturn); err != nil {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		for _, item := range cleanKeys {
+			updated := false
+			for i := range cacheReturn.Keys {
+				if cacheReturn.Keys[i].Key == item.Key && normalizeOrgCacheCategory(cacheReturn.Keys[i].Category) == category {
+					cacheReturn.Keys[i] = item
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				cacheReturn.Keys = append([]CacheKeyData{item}, cacheReturn.Keys...)
+			}
+		}
+
+		slice.Sort(cacheReturn.Keys[:], func(i, j int) bool {
+			return cacheReturn.Keys[i].Edited > cacheReturn.Keys[j].Edited
+		})
+
+		if target.limit > 0 && len(cacheReturn.Keys) > target.limit {
+			cacheReturn.Keys = cacheReturn.Keys[:target.limit]
+		}
+
+		data, err := json.Marshal(cacheReturn)
+		if err != nil {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		if err := SetCache(ctx, target.key, data, orgCacheListTTLMinutes); err != nil {
+			DeleteCache(ctx, target.key)
+		}
+	}
+
+	for suborg, subKeys := range suborgBuckets {
+		upsertOrgCacheKeysInListCache(ctx, suborg, category, subKeys)
+	}
+}
+
+func removeOrgCacheKeysFromListCache(ctx context.Context, orgId string, category string, keyNames []string) {
+	if !project.CacheDb || len(orgId) == 0 || len(keyNames) == 0 {
+		return
+	}
+
+	category = normalizeOrgCacheCategory(category)
+	removeSet := make(map[string]struct{}, len(keyNames))
+	for _, k := range keyNames {
+		if len(k) > 0 {
+			removeSet[k] = struct{}{}
+		}
+	}
+	if len(removeSet) == 0 {
+		return
+	}
+
+	for _, target := range getOrgCacheListCacheKeys(orgId, category) {
+		cache, err := GetCache(ctx, target.key)
+		if err != nil {
+			continue
+		}
+
+		cacheBytes, ok := cacheBytesFromInterface(cache)
+		if !ok {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		var cacheReturn CacheReturn
+		if err := json.Unmarshal(cacheBytes, &cacheReturn); err != nil {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		if len(cacheReturn.Cursor) > 0 {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		filtered := make([]CacheKeyData, 0, len(cacheReturn.Keys))
+		for _, k := range cacheReturn.Keys {
+			if _, shouldRemove := removeSet[k.Key]; !shouldRemove {
+				filtered = append(filtered, k)
+			}
+		}
+		cacheReturn.Keys = filtered
+
+		data, err := json.Marshal(cacheReturn)
+		if err != nil {
+			DeleteCache(ctx, target.key)
+			continue
+		}
+
+		if err := SetCache(ctx, target.key, data, orgCacheListTTLMinutes); err != nil {
+			DeleteCache(ctx, target.key)
+		}
+	}
+}
+
+type bulkCacheKeyResult struct {
+	dbKey     datastore.Key
+	storeData CacheKeyData
+	cacheData CacheKeyData
+	cacheId   string
+}
+
 // Used for cache for individual organizations
 // Tracks key by key, and scales pretty well :3
 func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]DatastoreKeyMini, error) {
@@ -14026,47 +15477,138 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 	timeNow := int64(time.Now().Unix())
 
 	dbKeys := []*datastore.Key{}
-
 	existingInfo := []DatastoreKeyMini{}
 
 	mainCategory := ""
+	orgId := ""
 	wg := sync.WaitGroup{}
 
-	// 1. Get the key first.
-	// 2. Validate suborg distribution and other category configs
+	// 1. Normalize categories and determine batch size
 	cnt := 0
-	for index, cacheData := range allKeys {
+	for index := range allKeys {
+		allKeys[index].Category = normalizeOrgCacheCategory(allKeys[index].Category)
+		cacheData := allKeys[index]
+
 		// Disallowing setting of multiple categories at a time
-		if index > 0 && len(cacheData.Category) > 0 {
+		if index > 0 && len(cacheData.Category) > 0 && len(mainCategory) > 0 {
 			if mainCategory != cacheData.Category {
 				continue
 			}
 		}
 
-		mainCategory = cacheData.Category
+		if index == 0 || len(mainCategory) == 0 {
+			mainCategory = cacheData.Category
+		}
+		if len(cacheData.OrgId) > 0 {
+			orgId = cacheData.OrgId
+		}
 		cnt += 1
 	}
 
-	cacheKeys := make(chan CacheKeyData, cnt)
-	datastoreKeys := make(chan datastore.Key, cnt)
-	orgId := ""
+	var preloadedCategoryConfig *DatastoreCategoryUpdate
+	var preloadedCategoryErr error
+	hasCategoryConfig := false
+	if len(orgId) > 0 && len(mainCategory) > 0 {
+		preloadedCategoryConfig, preloadedCategoryErr = GetDatastoreCategoryConfig(ctx, orgId, mainCategory)
+		hasCategoryConfig = true
+	}
+
+	// Preload existing keys via cache and batched GetMulti in Datastore mode to avoid N single-key Get + RunQuery calls.
+	preloadedExisting := make(map[string]*CacheKeyData, cnt)
+	if project.DbType != "opensearch" {
+		missingIds := make([]string, 0, cnt)
+		missingKeys := make([]*datastore.Key, 0, cnt)
+		seenIds := make(map[string]struct{}, cnt)
+
+		for index, cacheData := range allKeys {
+			if index > 0 && len(cacheData.Category) > 0 && mainCategory != cacheData.Category {
+				continue
+			}
+			rawId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
+			if len(cacheData.Category) > 0 {
+				rawId = fmt.Sprintf("%s_%s", rawId, cacheData.Category)
+			}
+			escapedId := url.QueryEscape(rawId)
+			if len(escapedId) > 127 {
+				escapedId = escapedId[:127]
+			}
+			if _, seen := seenIds[escapedId]; seen {
+				continue
+			}
+			seenIds[escapedId] = struct{}{}
+
+			if project.CacheDb {
+				if rawCache, cacheErr := GetCache(ctx, fmt.Sprintf("%s_%s", nameKey, escapedId)); cacheErr == nil {
+					if parsedBytes, ok := cacheBytesFromInterface(rawCache); ok && len(parsedBytes) > 0 {
+						cachedItem := &CacheKeyData{}
+						if json.Unmarshal(parsedBytes, cachedItem) == nil && len(cachedItem.Key) > 0 && normalizeOrgCacheCategory(cachedItem.Category) == cacheData.Category {
+							preloadedExisting[escapedId] = cachedItem
+							continue
+						}
+					}
+				}
+			}
+
+			missingIds = append(missingIds, escapedId)
+			missingKeys = append(missingKeys, datastore.NameKey(nameKey, escapedId, nil))
+		}
+
+		const maxLookupBatchSize = 500
+		for start := 0; start < len(missingKeys); start += maxLookupBatchSize {
+			end := start + maxLookupBatchSize
+			if end > len(missingKeys) {
+				end = len(missingKeys)
+			}
+			batchKeys := missingKeys[start:end]
+			batchIds := missingIds[start:end]
+			batchDst := make([]CacheKeyData, len(batchKeys))
+			getErr := project.Dbclient.GetMulti(ctx, batchKeys, batchDst)
+
+			var multiErr datastore.MultiError
+			isMultiErr := errors.As(getErr, &multiErr)
+			if getErr != nil && !isMultiErr {
+				continue
+			}
+
+			for i := range batchDst {
+				if isMultiErr && i < len(multiErr) && multiErr[i] != nil {
+					if !strings.Contains(multiErr[i].Error(), "cannot load field") {
+						continue
+					}
+				}
+				found := batchDst[i]
+				if len(found.Key) == 0 {
+					continue
+				}
+				found.FormattedKey = batchIds[i]
+				if found.Encrypted {
+					encryptionKey := fmt.Sprintf("%s_%d_%s_%s", found.OrgId, found.Created, found.Category, found.Key)
+					if newValue, decErr := HandleKeyDecryption([]byte(found.Value), encryptionKey); decErr == nil {
+						found.Value = string(newValue)
+					}
+				}
+				foundCopy := found
+				preloadedExisting[batchIds[i]] = &foundCopy
+			}
+		}
+	}
+
+	resultsChan := make(chan bulkCacheKeyResult, cnt)
+	sem := make(chan struct{}, 32)
 
 	for index, cacheData := range allKeys {
-		// 1. Get the key first.
-		// 2. Validate suborg distribution and other category configs
-
 		// Disallowing setting of multiple categories at a time
 		if index > 0 && len(cacheData.Category) > 0 {
 			if mainCategory != cacheData.Category {
 				continue
 			}
 		}
-
-		orgId = cacheData.OrgId
 
 		wg.Add(1)
 		go func(cacheData CacheKeyData, index int) {
 			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
 
 			keyUpdated := true
 
@@ -14075,36 +15617,56 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 			cacheData.Created = timeNow
 			cacheData.Edited = timeNow
 
-			cacheData.Category = strings.ReplaceAll(strings.ToLower(cacheData.Category), " ", "_")
+			cacheData.Category = normalizeOrgCacheCategory(cacheData.Category)
 			datastoreId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-			if len(cacheData.Category) > 0 && cacheData.Category != "default" {
+			if len(cacheData.Category) > 0 {
 				// Adds category on the end
 				datastoreId = fmt.Sprintf("%s_%s", datastoreId, cacheData.Category)
 			}
 
-			// Check for if the key already existed. Ok with
-			// goroutine as we use heavy caching for this.
-			sameValue := false
-			config, getCacheError := GetDatastoreKey(ctx, datastoreId, cacheData.Category)
+			escapedLookupId := url.QueryEscape(datastoreId)
+			if len(escapedLookupId) > 127 {
+				escapedLookupId = escapedLookupId[:127]
+			}
 
-			if getCacheError == nil && config.Value == cacheData.Value {
+			// Check for if the key already existed.
+			sameValue := false
+			var config *CacheKeyData
+			var getCacheError error
+			if project.DbType == "opensearch" {
+				config, getCacheError = GetDatastoreKey(ctx, datastoreId, cacheData.Category)
+			} else if existing, ok := preloadedExisting[escapedLookupId]; ok && existing != nil {
+				existingCopy := *existing
+				config = &existingCopy
+			} else {
+				getCacheError = errors.New("Key doesn't exist")
+			}
+
+			if getCacheError == nil && config != nil && config.Value == cacheData.Value {
 				sameValue = true
 			}
 
-			if len(cacheData.Enrichments) > 0 && len(cacheData.Value) == 0 {
+			if len(cacheData.Enrichments) > 0 && len(cacheData.Value) == 0 && config != nil {
 				if debug {
 					log.Printf("[DEBUG] Having enrichments with empty value doesn't make sense, skipping enrichments for key %s in category %s", cacheData.Key, cacheData.Category)
 				}
 
 				cacheData.Value = config.Value
+				if getCacheError == nil && config.Created > 0 {
+					sameValue = true
+				}
 			}
 
 			// Works on merging enrichments
 			if len(cacheData.Enrichments) > 0 {
 				timeNow := int64(time.Now().Unix())
 
-				// Start with existing ones
-				newObservables := config.Enrichments
+				// Start with a cloned copy of existing ones to avoid mutating cached slices in-place
+				var newObservables []Observable
+				if config != nil && len(config.Enrichments) > 0 {
+					newObservables = make([]Observable, len(config.Enrichments))
+					copy(newObservables, config.Enrichments)
+				}
 				for _, observable := range cacheData.Enrichments {
 					if len(observable.Value) == 0 {
 						continue
@@ -14116,7 +15678,7 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 							existed = true
 							newObservables[existingObsIndex].LastSeen = timeNow
 							if existingObs.FirstSeen == 0 {
-								existingObs.FirstSeen = timeNow
+								newObservables[existingObsIndex].FirstSeen = timeNow
 							}
 
 							continue
@@ -14133,9 +15695,10 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 				cacheData.Enrichments = newObservables
 			}
 
-			if getCacheError == nil && config.Created > 0 {
+			if getCacheError == nil && config != nil && config.Created > 0 {
 
 				// Compares old vs new, checks if allowed
+				rlsDenied := false
 
 				if cacheData.IgnoreSecurityRules == true {
 					//if debug {
@@ -14143,67 +15706,64 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 					//}
 					//os.Exit(3)
 				} else {
-					categoryConfig, err := GetDatastoreCategoryConfig(ctx, cacheData.OrgId, cacheData.Category)
+					categoryConfig := preloadedCategoryConfig
+					err := preloadedCategoryErr
+					if !hasCategoryConfig || cacheData.OrgId != orgId || cacheData.Category != mainCategory {
+						categoryConfig, err = GetDatastoreCategoryConfig(ctx, cacheData.OrgId, cacheData.Category)
+					}
 					if err != nil {
 						log.Printf("[WARNING] Failed getting category config for org %s and category %s: %s", orgId, mainCategory, err)
 					}
 
-					//if debug {
-					//	log.Printf("[DEBUG] RULECHECK %#v -> %#v", getCacheError, config.Created)
-					//}
-
 					ruleValid := true
-					for _, automation := range categoryConfig.Automations {
-						if !automation.Enabled {
-							continue
-						}
-
-						if automation.Name != "security_rules" && automation.Name != "Security Rules" {
-							continue
-						}
-
-						foundRule := ""
-						for _, option := range automation.Options {
-							if option.Key == "rule" {
-								foundRule = option.Value
-								break
+					if categoryConfig != nil {
+						for _, automation := range categoryConfig.Automations {
+							if !automation.Enabled {
+								continue
 							}
-						}
 
-						if debug {
-							log.Printf("[DEBUG] FOUND SECURITY RULES AUTOMATION FOR ORG %s AND CATEGORY %s: %#v", cacheData.OrgId, mainCategory, foundRule)
-						}
+							if strings.ReplaceAll(strings.ToLower(automation.Name), " ", "_") != "security_rules" {
+								continue
+							}
 
-						if len(foundRule) > 5 {
-							oldDoc := config.Value
-							newDoc := cacheData.Value
+							foundRule := ""
+							for _, option := range automation.Options {
+								if option.Key == "rule" {
+									foundRule = option.Value
+									break
+								}
+							}
 
-							mergedJSON, allowed, errString := EvalPolicyJSON(foundRule, oldDoc, newDoc)
 							if debug {
-								log.Printf("[DEBUG] RLS Security Rule OUTCOME (%s). Org: '%s', Key: '%s', Category: '%s': %#v. .\n\nError: %#v\n\n", foundRule, cacheData.OrgId, cacheData.Key, cacheData.Category, allowed, errString)
+								log.Printf("[DEBUG] FOUND SECURITY RULES AUTOMATION FOR ORG %s AND CATEGORY %s: %#v", cacheData.OrgId, mainCategory, foundRule)
 							}
 
-							// Since merge happens anyway, we are trusting it either way
-							cacheData.Value = mergedJSON
-							ruleValid = true
+							if len(foundRule) > 5 {
+								oldDoc := config.Value
+								newDoc := cacheData.Value
 
-							//if allowed {
-							//	ruleValid = true
-							//	cacheData.Value = mergedJSON
-							//} else {
-							//	ruleValid = false
-							//}
+								mergedJSON, allowed, errString := EvalPolicyJSON(foundRule, oldDoc, newDoc)
+								if debug {
+									log.Printf("[DEBUG] RLS Security Rule OUTCOME (%s). Org: '%s', Key: '%s', Category: '%s': %#v. .\n\nError: %#v\n\n", foundRule, cacheData.OrgId, cacheData.Key, cacheData.Category, allowed, errString)
+								}
 
+								if !allowed {
+									rlsDenied = true
+								}
+
+								// Since merge happens anyway, we are trusting it either way
+								cacheData.Value = mergedJSON
+								ruleValid = true
+							}
+
+							break
 						}
-
-						break
 					}
 
 					// This NEVER triggers. RLS just returns the merged JSON
 					// and we trust it. If we don't trust it, we can set
 					// ruleValid to false above.
 					if !ruleValid {
-						// Break out
 						if debug {
 							log.Printf("[DEBUG] ERROR: Rule is NOT valid! Skipping modification.")
 						}
@@ -14212,23 +15772,40 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 
 						cacheData.Existed = true
 						cacheData.Changed = keyUpdated
-						datastoreKeys <- *datastore.NameKey(nameKey, datastoreId, nil)
-						cacheKeys <- cacheData
+						resultsChan <- bulkCacheKeyResult{
+							dbKey:     *datastore.NameKey(nameKey, datastoreId, nil),
+							storeData: cacheData,
+							cacheData: cacheData,
+						}
 						return
 					}
 				}
 
 				cacheData.Created = config.Created
 				cacheData.Authorization = config.Authorization
-				cacheData.SuborgDistribution = config.SuborgDistribution
+				if len(cacheData.SuborgDistribution) == 0 && len(config.SuborgDistribution) > 0 {
+					cacheData.SuborgDistribution = append([]string(nil), config.SuborgDistribution...)
+				}
 				cacheData.PublicAuthorization = config.PublicAuthorization
 
 				if len(cacheData.Enrichments) == 0 && len(config.Enrichments) > 0 {
-					cacheData.Enrichments = config.Enrichments
+					cacheData.Enrichments = append([]Observable(nil), config.Enrichments...)
 				}
 
 				if len(cacheData.Tags) == 0 {
-					cacheData.Tags = config.Tags
+					if len(config.Tags) > 0 {
+						cacheData.Tags = append([]string(nil), config.Tags...)
+					}
+				} else {
+					for _, existingTag := range config.Tags {
+						if strings.HasPrefix(existingTag, "agent-") && !ArrayContains(cacheData.Tags, existingTag) {
+							cacheData.Tags = append(cacheData.Tags, existingTag)
+						}
+					}
+				}
+
+				if config.Value == cacheData.Value || rlsDenied {
+					sameValue = true
 				} else {
 					sameValue = false
 				}
@@ -14247,25 +15824,12 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 			// Makes sure
 			cacheData.IgnoreSecurityRules = false
 
-			// Sets new keys in cache so they can be queried fast next time
-			marshalledEntry, err := json.Marshal(cacheData)
-			if err == nil {
-				newCacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-				if len(cacheData.Category) > 0 && cacheData.Category != "default" {
-					newCacheId = fmt.Sprintf("%s_%s", newCacheId, cacheData.Category)
-				}
-
-				newCacheId = url.QueryEscape(newCacheId)
-				if len(newCacheId) > 127 {
-					newCacheId = newCacheId[0:127]
-				}
-
-				newCacheId = fmt.Sprintf("org_cache_%s", newCacheId)
-				SetCache(ctx, newCacheId, marshalledEntry, 62)
-			}
-
 			// URL encode
 			datastoreId = url.QueryEscape(datastoreId)
+			if len(datastoreId) > 127 {
+				datastoreId = datastoreId[:127]
+			}
+
 			if len(cacheData.PublicAuthorization) == 0 && cacheData.Category != "protected" {
 				cacheData.PublicAuthorization = uuid.NewV4().String()
 			}
@@ -14273,15 +15837,15 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 			cacheData.Authorization = ""
 
 			allKeys[index] = cacheData
-			if len(datastoreId) > 127 {
-				datastoreId = datastoreId[:127]
-			}
+			plaintextCacheData := cacheData
+			plaintextCacheData.Encrypted = false
+
+			newCacheId := fmt.Sprintf("org_cache_%s", datastoreId)
 
 			if cacheData.Category == "protected" {
 				cacheData.Encrypted = true
 
 				encryptionKey := fmt.Sprintf("%s_%d_%s_%s", cacheData.OrgId, cacheData.Created, cacheData.Category, cacheData.Key)
-				//newValue, err := HandleKeyDecryption([]byte(field.Value), parsedKey)
 				newValue, err := HandleKeyEncryption([]byte(cacheData.Value), encryptionKey)
 				if err != nil {
 					cacheData.Encrypted = false
@@ -14290,53 +15854,43 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 				}
 			}
 
+			skipAutomationKey := fmt.Sprintf("datastore_unchanged_%s_%s_%s", cacheData.OrgId, cacheData.Category, cacheData.Key)
 			if sameValue {
-				// cacheData.Changed = false
-
-				// FIXME: Should NOT be returning keys?
-				// This would overwrite keys otherwise which is...
-				// unnecessary. At least it makes edited => last seen
-				// This may mean to sen nil to datastoreKeys & cacheKeys
-				// It does however still have to take into account Existed, which means we need to pass along details :)
-				//datastoreKeys <- *datastore.NameKey("", datastoreId, nil)
-				//cacheKeys <- CacheKeyData{}
-
+				SetCache(ctx, skipAutomationKey, []byte(fmt.Sprintf("%d", len(cacheData.Value))), 5000, true)
+			} else {
+				DeleteCache(ctx, skipAutomationKey)
 			}
 
 			cacheData.Changed = keyUpdated
-			datastoreKeys <- *datastore.NameKey(nameKey, datastoreId, nil)
-			cacheKeys <- cacheData
+			resultsChan <- bulkCacheKeyResult{
+				dbKey:     *datastore.NameKey(nameKey, datastoreId, nil),
+				storeData: cacheData,
+				cacheData: plaintextCacheData,
+				cacheId:   newCacheId,
+			}
 		}(cacheData, index)
-		// Should set cache key here just in case? :thinking:
 	}
 
 	wg.Wait()
-	close(cacheKeys)
-	close(datastoreKeys)
+	close(resultsChan)
 
 	// Ensures no duplicates
 	newArray := []CacheKeyData{}
+	committedResults := []bulkCacheKeyResult{}
 	handledKeys := []string{}
 
-	skippedKeys := []string{}
-	for key := range cacheKeys {
+	for res := range resultsChan {
+		key := res.storeData
 		if key.Key == "" {
-			//if debug {
-			//	log.Printf("[DEBUG] Skipping empty key in category %s", key.Category)
-			//}
 			continue
 		}
 
 		// Assumes duplicates
 		checkKey := fmt.Sprintf("%s_%s", key.Key, key.Category)
 		if ArrayContains(handledKeys, checkKey) {
-			//if debug {
-			//	log.Printf("[DEBUG] Skipping duplicate key %s in category %s", key.Key, key.Category)
-			//}
-
-			handledKeys = append(handledKeys, checkKey)
 			continue
 		}
+		handledKeys = append(handledKeys, checkKey)
 
 		// Details to help with filtering old vs new
 		// Built for the "is_in_datastore" shuffle tools action
@@ -14348,90 +15902,17 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 
 		existingInfo = append(existingInfo, minKey)
 		if !key.Changed {
-			parsedKey := fmt.Sprintf("%s_%s_%s", key.OrgId, key.Key, key.Category)
-			skippedKeys = append(skippedKeys, parsedKey)
-			//log.Printf("[DEBUG] Key %s did NOT change, skipping database", parsedKey)
 			continue
 		}
 
-		key.Existed = false
-		key.Changed = false
-		newArray = append(newArray, key)
-
-	}
-
-	handledKeys = []string{}
-	for key := range datastoreKeys {
-		if key.Name == "" {
-			//if debug {
-			//	log.Printf("[DEBUG] Skipping empty datastore key")
-			//}
-
-			continue
-		}
-
-		// Duplicate handler
-		if ArrayContains(handledKeys, key.Name) {
-			//if debug {
-			//	log.Printf("[DEBUG] Skipping duplicate datastore key %s", key.Name)
-			//}
-
-			continue
-		}
-
-		if ArrayContains(skippedKeys, key.Name) {
-			//if debug {
-			//	log.Printf("[DEBUG] Skipping datastore key %s as it was marked as skipped due to no changes", key.Name)
-			//}
-
-			continue
-		}
-
-		// Look for empty keys and continue if so:
-		handledKeys = append(handledKeys, key.Name)
-		dbKeys = append(dbKeys, &key)
-	}
-
-	// Autofixer on the fly
-	if len(newArray) != len(dbKeys) {
-		dbKeys = []*datastore.Key{}
-
-		// FIXME: newArray backwards to ALWAYS have latest key? Is latest last
-		// or first in the array? :thinking:
-		handledKeys := []string{}
-		skippedIndexes := []int{}
-		for skipIndex, cacheData := range newArray {
-			datastoreId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-			if len(cacheData.Category) > 0 && cacheData.Category != "default" {
-				// Adds category on the end
-				datastoreId = fmt.Sprintf("%s_%s", datastoreId, cacheData.Category)
-			}
-
-			if ArrayContains(handledKeys, datastoreId) {
-				skippedIndexes = append(skippedIndexes, skipIndex)
-				continue
-			}
-
-			handledKeys = append(handledKeys, datastoreId)
-
-			dbKeys = append(dbKeys, datastore.NameKey(nameKey, strings.ToLower(datastoreId), nil))
-		}
-
-		// Cleanup newArray again due to transactional handler
-		// Example where problems show up are nested items:
-		// 		Multiple emails in the same thread
-		if len(skippedIndexes) > 0 {
-			newDeduped := []CacheKeyData{}
-			for index, val := range newArray {
-				if ArrayContainsInt(skippedIndexes, index) {
-					continue
-				}
-
-				newDeduped = append(newDeduped, val)
-			}
-
-			newArray = newDeduped
-		}
+		res.storeData.Existed = false
+		res.storeData.Changed = false
+		res.cacheData.Existed = false
+		res.cacheData.Changed = false
+		dbKeyCopy := res.dbKey
+		dbKeys = append(dbKeys, &dbKeyCopy)
+		newArray = append(newArray, res.storeData)
+		committedResults = append(committedResults, res)
 	}
 
 	for _, cacheData := range newArray {
@@ -14452,136 +15933,141 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 	}
 
 	// New struct, to not add body, author etc
-	if project.DbType == "opensearch" {
-		var buf bytes.Buffer
+	if len(newArray) > 0 {
+		if project.DbType == "opensearch" {
+			var buf bytes.Buffer
 
-		// Bulk encoding them
-		for _, cacheData := range newArray {
-			cacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-			if len(cacheData.Category) > 0 && cacheData.Category != "default" {
-				cacheId = fmt.Sprintf("%s_%s", cacheId, cacheData.Category)
-			}
-
-			// URL encode
-			cacheId = url.QueryEscape(cacheId)
-			if len(cacheId) > 127 {
-				cacheId = cacheId[:127]
-			}
-
-			meta := map[string]map[string]string{
-				"index": {
-					"_index": strings.ToLower(GetESIndexPrefix(nameKey)),
-					"_id":    cacheId,
-				},
-			}
-
-			metaLine, err := json.Marshal(meta)
-			if err != nil {
-				log.Printf("[ERROR] Failed marshalling meta in SetDatastoreKeyBulk: %s", err)
-				continue
-			}
-
-			buf.Write(metaLine)
-			buf.WriteByte('\n')
-
-			docLine, err := json.Marshal(cacheData)
-			if err != nil {
-				log.Printf("[ERROR] Failed marshalling doc in SetDatastoreKeyBulk: %s", err)
-				continue
-			}
-
-			if debug {
-				log.Printf("[DEBUG] Doc with key %s is being rolled", cacheId)
-			}
-
-			buf.Write(docLine)
-			buf.WriteByte('\n')
-		}
-
-		resp, err := project.Es.Bulk(ctx, opensearchapi.BulkReq{
-			Body:  bytes.NewReader(buf.Bytes()),
-			Index: strings.ToLower(GetESIndexPrefix(nameKey)),
-			// Refresh for immediate read-after-write; matches indexEs().
-			Params: opensearchapi.BulkParams{Refresh: "true"},
-		})
-
-		res := resp.Inspect().Response
-		defer res.Body.Close()
-
-		if err == nil {
-			if debug {
-				log.Printf("[DEBUG] There was no error sending bulk request to Opensearch for cache key")
-				// print body
-				body, err := ioutil.ReadAll(res.Body)
-				if err != nil {
-					log.Printf("[ERROR] Error reading response body: %s", err)
-				} else {
-					log.Printf("[DEBUG] Response body: %s", string(body))
+			// Bulk encoding them
+			for _, cacheData := range newArray {
+				cacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
+				if len(cacheData.Category) > 0 && cacheData.Category != "default" {
+					cacheId = fmt.Sprintf("%s_%s", cacheId, cacheData.Category)
 				}
+
+				// URL encode
+				cacheId = url.QueryEscape(cacheId)
+				if len(cacheId) > 127 {
+					cacheId = cacheId[:127]
+				}
+
+				meta := map[string]map[string]string{
+					"index": {
+						"_index": strings.ToLower(GetESIndexPrefix(nameKey)),
+						"_id":    cacheId,
+					},
+				}
+
+				metaLine, err := json.Marshal(meta)
+				if err != nil {
+					log.Printf("[ERROR] Failed marshalling meta in SetDatastoreKeyBulk: %s", err)
+					continue
+				}
+
+				buf.Write(metaLine)
+				buf.WriteByte('\n')
+
+				docLine, err := json.Marshal(cacheData)
+				if err != nil {
+					log.Printf("[ERROR] Failed marshalling doc in SetDatastoreKeyBulk: %s", err)
+					continue
+				}
+
+				if debug {
+					log.Printf("[DEBUG] Doc with key %s is being rolled", cacheId)
+				}
+
+				buf.Write(docLine)
+				buf.WriteByte('\n')
 			}
-		}
 
-		if err != nil {
-			log.Printf("[ERROR] Error sending bulk request to Opensearch: %s", err)
+			resp, err := project.Es.Bulk(ctx, opensearchapi.BulkReq{
+				Body:  bytes.NewReader(buf.Bytes()),
+				Index: strings.ToLower(GetESIndexPrefix(nameKey)),
+				// Refresh for immediate read-after-write; matches indexEs().
+				Params: opensearchapi.BulkParams{Refresh: "true"},
+			})
 
-			body, err := ioutil.ReadAll(res.Body)
 			if err != nil {
+				log.Printf("[ERROR] Error sending bulk request to Opensearch: %s", err)
 				if strings.Contains(err.Error(), "index_not_found_exception") {
 					return existingInfo, nil
+				}
+
+				if resp != nil {
+					if res := resp.Inspect().Response; res != nil && res.Body != nil {
+						defer res.Body.Close()
+						body, readErr := ioutil.ReadAll(res.Body)
+						if readErr == nil {
+							log.Printf("[ERROR] Error getting response from Opensearch (set datastore key bulk): %s. Body: %s", err, body)
+							return existingInfo, err
+						}
+					}
 				}
 
 				log.Printf("[ERROR] Error getting response from Opensearch (set datastore key bulk): %s", err)
 				return existingInfo, err
 			}
 
-			log.Printf("[ERROR] Error getting response from Opensearch (set datastore key bulk): %s. Body: %s", err, body)
-			return existingInfo, err
+			if resp != nil {
+				if res := resp.Inspect().Response; res != nil {
+					if res.Body != nil {
+						defer res.Body.Close()
+						if debug {
+							log.Printf("[DEBUG] There was no error sending bulk request to Opensearch for cache key")
+							body, readErr := ioutil.ReadAll(res.Body)
+							if readErr != nil {
+								log.Printf("[ERROR] Error reading response body: %s", readErr)
+							} else {
+								log.Printf("[DEBUG] Response body: %s", string(body))
+							}
+						}
+					}
+					if debug {
+						log.Printf("[DEBUG] Response status: %d", res.StatusCode)
+					}
+				}
+			}
+
+		} else {
+			if len(newArray) != len(dbKeys) {
+				log.Printf("[ERROR] SetDatastoreKeyBulk: Length of newArray (%d) and allKeys (%d) do not match", len(newArray), len(allKeys))
+
+				return existingInfo, errors.New("SetDatastoreKeyBulk: Length of newArray and allKeys do not match")
+			}
+
+			const maxBatchSize = 500
+			for start := 0; start < len(newArray); start += maxBatchSize {
+				end := start + maxBatchSize
+				if end > len(newArray) {
+					end = len(newArray)
+				}
+				if _, err := project.Dbclient.PutMulti(ctx, dbKeys[start:end], newArray[start:end]); err != nil {
+					log.Printf("[ERROR] Error setting bulk org datastore: %s", err)
+					return existingInfo, err
+				}
+			}
 		}
 
-		if debug {
-			log.Printf("[DEBUG] Response status: %d", res.StatusCode)
-		}
-
-	} else {
-		if len(newArray) != len(dbKeys) {
-			log.Printf("[ERROR] SetDatastoreKeyBulk: Length of newArray (%d) and allKeys (%d) do not match", len(newArray), len(allKeys))
-
-			return existingInfo, errors.New("SetDatastoreKeyBulk: Length of newArray and allKeys do not match")
-		}
-
-		if _, err := project.Dbclient.PutMulti(ctx, dbKeys, newArray); err != nil {
-			log.Printf("[ERROR] Error setting bulk org datastore: %s", err)
-			return existingInfo, err
-		}
-	}
-
-	if len(newArray) > 0 {
 		if debug {
 			log.Printf("[INFO] SetDatastoreKeyBulk: Successfully set %d key(s) in category %s for org %s", len(newArray), mainCategory, orgId)
 		}
+
+		if project.CacheDb {
+			cacheListItems := make([]CacheKeyData, 0, len(committedResults))
+			for _, res := range committedResults {
+				if len(res.cacheId) > 0 {
+					if marshalledEntry, err := json.Marshal(res.cacheData); err == nil {
+						_ = SetCache(ctx, res.cacheId, marshalledEntry, 62)
+					}
+				}
+				cacheListItems = append(cacheListItems, res.cacheData)
+			}
+			upsertOrgCacheKeysInListCache(ctx, orgId, mainCategory, cacheListItems)
+		}
 	}
 
-	/*
-		if project.CacheDb {
-			cacheKey := fmt.Sprintf("%s_%s", nameKey, cacheId)
-			err = SetCache(ctx, cacheKey, data, 30)
-			if err != nil {
-				log.Printf("[ERROR] Failed setting cache for set cache key '%s': %s", cacheKey, err)
-			}
-
-			// Delete cache in current org + category + child orgs
-			cursor := ""
-			currentKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, cursor, cacheData.OrgId, cacheData.Category)
-			DeleteCache(ctx, currentKey)
-
-			for _, suborg := range cacheData.SuborgDistribution {
-				currentKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, cursor, suborg, cacheData.Category)
-				DeleteCache(ctx, currentKey)
-			}
-		}
-	*/
-
-	for cnt, cacheData := range newArray {
+	for cnt, committed := range committedResults {
+		cacheData := committed.cacheData
 		// Maxing out at 100 for now just in case
 		if cnt > 100 {
 			break
@@ -14626,12 +16112,16 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 	}
 
 	// Look for category triggers
-	if len(mainCategory) > 0 && mainCategory != "default" && len(newArray) > 0 && len(newArray[0].OrgId) > 0 {
+	if len(mainCategory) > 0 && mainCategory != "default" && len(committedResults) > 0 && len(committedResults[0].cacheData.OrgId) > 0 {
 
-		orgId := newArray[0].OrgId
+		orgId := committedResults[0].cacheData.OrgId
 
-		categoryConfig, err := GetDatastoreCategoryConfig(ctx, orgId, mainCategory)
-		if err != nil {
+		categoryConfig := preloadedCategoryConfig
+		err := preloadedCategoryErr
+		if !hasCategoryConfig || orgId != committedResults[0].cacheData.OrgId {
+			categoryConfig, err = GetDatastoreCategoryConfig(ctx, orgId, mainCategory)
+		}
+		if err != nil || categoryConfig == nil {
 			// Set it in the DB
 			categoryUpdate := DatastoreCategoryUpdate{
 				Category: mainCategory,
@@ -14648,30 +16138,18 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 			if err != nil {
 				log.Printf("[ERROR] Failed setting datastore category config for org %s and category %s: %s", orgId, mainCategory, err)
 			}
+			DeleteCache(ctx, fmt.Sprintf("datastore_category_%s", orgId))
 		} else {
-			for _, cacheData := range newArray {
+			for _, committed := range committedResults {
+				cacheData := committed.cacheData
 				for _, automation := range categoryConfig.Automations {
 					if !automation.Enabled {
 						continue
 					}
 
-					if automation.Name == "security_rules" || automation.Name == "Security Rules" {
+					if strings.ReplaceAll(strings.ToLower(automation.Name), " ", "_") == "security_rules" {
 						continue
 					}
-
-					/*
-						if len(automation.Options) == 0 {
-							if debug {
-								log.Printf("\n\n\n[ERROR] Debug: Automation '%s' in category '%s' has no options, skipping\n\n\n", automation.Name, categoryConfig.Category)
-							}
-
-							continue
-						}
-					*/
-
-					//if debug {
-					//	log.Printf("[DEBUG] Found automation '%s' to run (2). Value: '%s'", automation.Name, automation.Options[0].Value)
-					//}
 
 					// Run the automation
 					// This should make a notification if it fails
@@ -14696,17 +16174,6 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 			}
 		}
 	}
-
-	if len(mainCategory) == 0 {
-		DeleteCache(ctx, fmt.Sprintf("%s_%s_%s", nameKey, "", orgId))
-	}
-
-	cacheKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, "", orgId, mainCategory)
-	DeleteCache(ctx, cacheKey)
-	DeleteCache(ctx, fmt.Sprintf("%s_50", cacheKey))
-	DeleteCache(ctx, fmt.Sprintf("%s_100", cacheKey))
-	DeleteCache(ctx, fmt.Sprintf("%s_1000", cacheKey))
-	DeleteCache(ctx, fmt.Sprintf("datastore_category_%s", orgId))
 
 	return existingInfo, nil
 }
@@ -15016,8 +16483,9 @@ func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error 
 // Primarily used for updating tags and other metadata.
 func SetDatastoreKeyMeta(ctx context.Context, cacheData CacheKeyData) error {
 	nameKey := "org_cache"
+	cacheData.Category = normalizeOrgCacheCategory(cacheData.Category)
 	cacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-	if len(cacheData.Category) > 0 && cacheData.Category != "default" {
+	if len(cacheData.Category) > 0 {
 		cacheId = fmt.Sprintf("%s_%s", cacheId, cacheData.Category)
 	}
 
@@ -15038,6 +16506,20 @@ func SetDatastoreKeyMeta(ctx context.Context, cacheData CacheKeyData) error {
 		}
 
 		cacheData.Tags = newTags
+	}
+
+	plaintextCacheData := cacheData
+	if cacheData.Category == "protected" && !cacheData.Encrypted {
+		storeCopy := cacheData
+		storeCopy.Encrypted = true
+		encryptionKey := fmt.Sprintf("%s_%d_%s_%s", storeCopy.OrgId, storeCopy.Created, storeCopy.Category, storeCopy.Key)
+		newValue, err := HandleKeyEncryption([]byte(storeCopy.Value), encryptionKey)
+		if err != nil {
+			storeCopy.Encrypted = false
+		} else {
+			storeCopy.Value = string(newValue)
+		}
+		cacheData = storeCopy
 	}
 
 	data, err := json.Marshal(cacheData)
@@ -15061,10 +16543,18 @@ func SetDatastoreKeyMeta(ctx context.Context, cacheData CacheKeyData) error {
 
 	if project.CacheDb {
 		cacheKey := fmt.Sprintf("%s_%s", nameKey, cacheId)
-		err = SetCache(ctx, cacheKey, data, 30)
+		cacheBytes := data
+		if plaintextCacheData.Category == "protected" {
+			if plainBytes, plainErr := json.Marshal(plaintextCacheData); plainErr == nil {
+				cacheBytes = plainBytes
+			}
+		}
+		err = SetCache(ctx, cacheKey, cacheBytes, 30)
 		if err != nil {
 			log.Printf("[ERROR] Failed setting cache for set cache key '%s': %s", cacheKey, err)
 		}
+
+		upsertOrgCacheKeysInListCache(ctx, plaintextCacheData.OrgId, plaintextCacheData.Category, []CacheKeyData{plaintextCacheData})
 	}
 
 	return nil
@@ -15080,9 +16570,11 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 		cacheData.Created = timeNow
 	}
 
+	cacheData.Category = normalizeOrgCacheCategory(cacheData.Category)
+
 	//cacheId := fmt.Sprintf("%s_%s_%s", cacheData.OrgId, cacheData.WorkflowId, cacheData.Key)
 	cacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
-	if len(cacheData.Category) > 0 && cacheData.Category != "default" {
+	if len(cacheData.Category) > 0 {
 		cacheId = fmt.Sprintf("%s_%s", cacheId, cacheData.Category)
 	}
 
@@ -15097,7 +16589,9 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 		cacheData.PublicAuthorization = uuid.NewV4().String()
 	}
 
-	cacheData.Category = strings.ReplaceAll(strings.ToLower(cacheData.Category), " ", "_")
+	plaintextCacheData := cacheData
+	plaintextCacheData.Encrypted = false
+	plaintextCacheData.FormattedKey = cacheId
 
 	// Test just for protected category (for now)
 	if cacheData.Category == "protected" {
@@ -15135,26 +16629,25 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 
 	if project.CacheDb {
 		cacheKey := fmt.Sprintf("%s_%s", nameKey, cacheId)
-		err = SetCache(ctx, cacheKey, data, 30)
+		cacheBytes := data
+		if plaintextCacheData.Category == "protected" {
+			if plainBytes, plainErr := json.Marshal(plaintextCacheData); plainErr == nil {
+				cacheBytes = plainBytes
+			}
+		}
+		err = SetCache(ctx, cacheKey, cacheBytes, 62)
 		if err != nil {
 			log.Printf("[ERROR] Failed setting cache for set cache key '%s': %s", cacheKey, err)
 		}
 
-		// Delete cache in current org + category + child orgs
-		cursor := ""
-		currentKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, cursor, cacheData.OrgId, cacheData.Category)
-		DeleteCache(ctx, currentKey)
-
-		for _, suborg := range cacheData.SuborgDistribution {
-			currentKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, cursor, suborg, cacheData.Category)
-			DeleteCache(ctx, currentKey)
-		}
+		// Update cached list in-place instead of deleting on every write
+		upsertOrgCacheKeysInListCache(ctx, plaintextCacheData.OrgId, plaintextCacheData.Category, []CacheKeyData{plaintextCacheData})
 	}
 
 	// Look for category triggers
 	if len(cacheData.Category) > 0 && cacheData.Category != "default" {
 		categoryConfig, err := GetDatastoreCategoryConfig(ctx, cacheData.OrgId, cacheData.Category)
-		if err != nil {
+		if err != nil || categoryConfig == nil {
 			// Set it in the DB
 			categoryUpdate := DatastoreCategoryUpdate{
 				Category: cacheData.Category,
@@ -15178,11 +16671,16 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 					continue
 				}
 
-				if len(automation.Options) == 0 {
+				parsedAutoName := strings.ReplaceAll(strings.ToLower(automation.Name), " ", "_")
+				if parsedAutoName == "security_rules" {
 					continue
 				}
 
-				if debug {
+				if len(automation.Options) == 0 && parsedAutoName != "enrich" {
+					continue
+				}
+
+				if debug && len(automation.Options) > 0 {
 					log.Printf("[DEBUG] Found automation %s to run. Value: %s", automation.Name, automation.Options[0].Value)
 				}
 
@@ -15204,7 +16702,7 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 							"Datastore_Automation_Error",
 						)
 					}
-				}(cacheData, automation)
+				}(plaintextCacheData, automation)
 			}
 		}
 	}
@@ -15218,12 +16716,12 @@ func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKey
 	cacheData := &CacheKeyData{}
 	nameKey := "org_cache"
 
-	category = strings.ReplaceAll(strings.ToLower(category), " ", "_")
-	if len(category) > 0 && category != "default" {
+	normalizedCategory := normalizeOrgCacheCategory(category)
+	if len(normalizedCategory) > 0 {
 		// FIXME: If they key itself is 'test_protected' and category
 		// is 'protected' this breaks... Keeping it for now.
-		if !strings.HasSuffix(id, fmt.Sprintf("_%s", category)) {
-			id = fmt.Sprintf("%s_%s", id, category)
+		if !strings.HasSuffix(id, fmt.Sprintf("_%s", normalizedCategory)) {
+			id = fmt.Sprintf("%s_%s", id, normalizedCategory)
 		}
 	}
 
@@ -15241,10 +16739,12 @@ func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKey
 	if project.CacheDb {
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
-			parsedCache := []byte(cache.([]uint8))
-			err = json.Unmarshal(parsedCache, cacheData)
-			if err == nil {
-				return cacheData, nil
+			if parsedCache, ok := cacheBytesFromInterface(cache); ok && len(parsedCache) > 0 {
+				err = json.Unmarshal(parsedCache, cacheData)
+				if err == nil && len(cacheData.Key) > 0 && normalizeOrgCacheCategory(cacheData.Category) == normalizedCategory {
+					return cacheData, nil
+				}
+				cacheData = &CacheKeyData{}
 			}
 		} else {
 			//log.Printf("[DEBUG] Failed getting cache for cache key %s: %s", id, err)
@@ -15295,25 +16795,17 @@ func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKey
 	} else {
 		key := datastore.NameKey(nameKey, id, nil)
 		if err := project.Dbclient.Get(ctx, key, cacheData); err != nil {
-			if project.CacheDb {
-				data, err := json.Marshal(cacheData)
-				if err != nil {
-					log.Printf("[ERROR] Failed marshalling in getcachekey (2): %s", err)
-				} else {
-					err = SetCache(ctx, cacheKey, data, 30)
-					if err != nil {
-						log.Printf("[ERROR] Failed setting cache for get cache key (2): %s", err)
-					}
-				}
-			}
-
 			if strings.Contains(err.Error(), `cannot load field`) {
 				log.Printf("[ERROR] Error in cache key loading. Migrating org cache to new handler (3): %s", err)
 				err = nil
 			} else {
 				//log.Printf("[WARNING] Error in datastore key loading for %s: %s", id, err)
+				if !strings.Contains(err.Error(), "no such entity") {
+					return cacheData, err
+				}
 
-				if len(category) > 0 && category != "default" {
+				if len(normalizedCategory) > 0 {
+					return cacheData, err
 				} else {
 					// Search for key by removing first uuid part
 					newId := id
@@ -15344,34 +16836,25 @@ func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKey
 					if err != nil {
 						if !strings.Contains(err.Error(), `cannot load field`) {
 							log.Printf("[WARNING] Failed getting datastoreKey (2) %s: %s", newId, err)
-
-							if project.CacheDb {
-								data, err := json.Marshal(cacheData)
-								if err != nil {
-									log.Printf("[WARNING] Failed marshalling in getcachekey (3): %s", err)
-									return cacheData, nil
-								}
-
-								err = SetCache(ctx, cacheKey, data, 30)
-								if err != nil {
-									log.Printf("[WARNING] Failed setting cache for get cache key (3): %s", err)
-								}
-							}
-
 							return cacheData, err
 						}
 					}
 
 					if len(cacheKeys) > 0 {
 						for _, cacheKey := range cacheKeys {
+							if normalizeOrgCacheCategory(cacheKey.Category) != normalizedCategory {
+								continue
+							}
 							if cacheKey.OrgId == orgId {
-								cacheData = &cacheKey
+								foundCopy := cacheKey
+								cacheData = &foundCopy
 								break
 							}
 
 							for _, subOrg := range cacheKey.SuborgDistribution {
 								if subOrg == orgId {
-									cacheData = &cacheKey
+									foundCopy := cacheKey
+									cacheData = &foundCopy
 									break
 								}
 							}
@@ -15390,6 +16873,10 @@ func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKey
 		} else {
 			cacheData.FormattedKey = id
 		}
+	}
+
+	if cacheData == nil || len(cacheData.Key) == 0 || normalizeOrgCacheCategory(cacheData.Category) != normalizedCategory {
+		return cacheData, errors.New("Key doesn't exist")
 	}
 
 	if cacheData.Encrypted {
@@ -16307,6 +17794,44 @@ func GetCacheKeyCount(ctx context.Context, orgId string, category string) (int, 
 	return count, nil
 }
 
+func hasExpiredOrgCacheKeys(ctx context.Context, orgId string, category string, keys []CacheKeyData) bool {
+	if len(keys) == 0 || len(orgId) == 0 {
+		return false
+	}
+
+	categories := []string{}
+	if len(category) > 0 && category != "default" {
+		categories = []string{category}
+	} else {
+		for _, k := range keys {
+			if len(k.Category) > 0 && k.Category != "default" && !ArrayContains(categories, k.Category) {
+				categories = append(categories, k.Category)
+			}
+		}
+	}
+
+	if len(categories) == 0 {
+		return false
+	}
+
+	now := time.Now().Unix()
+	for _, cat := range categories {
+		categoryConfig, err := GetDatastoreCategoryConfig(ctx, orgId, cat)
+		if err != nil || categoryConfig == nil || categoryConfig.Settings.Timeout < 60 {
+			continue
+		}
+
+		editedTime := now - int64(categoryConfig.Settings.Timeout)
+		for _, k := range keys {
+			if k.Category == cat && k.Edited < editedTime {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int, inputcursor string, cleanupDepthParam ...int) ([]CacheKeyData, string, error) {
 	if os.Getenv("SHUFFLE_SWARM_CONFIG") == "run" || project.Environment == "worker" {
 		if debug && category != "protected" {
@@ -16330,9 +17855,7 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 		}
 	}
 
-	if strings.ToLower(category) == "default" {
-		category = ""
-	}
+	category = normalizeOrgCacheCategory(category)
 
 	if max > 1000 {
 		max = 1000
@@ -16342,7 +17865,6 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 		max = 1
 	}
 
-	category = strings.ReplaceAll(strings.ToLower(category), " ", "_")
 	cacheKey := fmt.Sprintf("%s_%s_%s_%s", nameKey, inputcursor, orgId, category)
 	if max == 50 || max == 100 || max == 1000 {
 		cacheKey = fmt.Sprintf("%s_%d", cacheKey, max)
@@ -16354,21 +17876,57 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 		Cursor: "",
 		Keys:   []CacheKeyData{},
 	}
-	//if project.CacheDb && category == "protected" {
 	if project.CacheDb {
 		cache, err := GetCache(ctx, cacheKey)
 		if err == nil {
-			cacheData := []byte(cache.([]uint8))
-			err = json.Unmarshal(cacheData, &cacheReturn)
-			if err == nil {
-
-				// Avoids an issue with bad caching
-				if len(cacheReturn.Keys) > 1 {
-					return cacheReturn.Keys, cacheReturn.Cursor, nil
+			if cacheData, ok := cacheBytesFromInterface(cache); ok && len(cacheData) > 0 {
+				err = json.Unmarshal(cacheData, &cacheReturn)
+				if err == nil {
+					if cacheReturn.Keys == nil {
+						cacheReturn.Keys = []CacheKeyData{}
+					}
+					if !hasExpiredOrgCacheKeys(ctx, orgId, category, cacheReturn.Keys) {
+						return cacheReturn.Keys, cacheReturn.Cursor, nil
+					}
 				}
 			}
-		} else {
-			//log.Printf("[DEBUG] Failed getting cache for appstats: %s", err)
+		}
+
+		// If querying the first page and the exact limit key missed, check if another cached first-page variant can satisfy it.
+		if inputcursor == "" {
+			for _, candidateTarget := range getOrgCacheListCacheKeys(orgId, category) {
+				if candidateTarget.key == cacheKey {
+					continue
+				}
+				candidateRaw, candidateErr := GetCache(ctx, candidateTarget.key)
+				if candidateErr != nil {
+					continue
+				}
+				candidateBytes, ok := cacheBytesFromInterface(candidateRaw)
+				if !ok || len(candidateBytes) == 0 {
+					continue
+				}
+				var candidateReturn CacheReturn
+				if err := json.Unmarshal(candidateBytes, &candidateReturn); err != nil {
+					continue
+				}
+				if candidateReturn.Keys == nil {
+					candidateReturn.Keys = []CacheKeyData{}
+				}
+				if hasExpiredOrgCacheKeys(ctx, orgId, category, candidateReturn.Keys) {
+					continue
+				}
+				// If the cached entry holds the complete category (no next cursor) and has <= max keys,
+				// or if it has at least max keys and we only need up to max:
+				if candidateReturn.Cursor == "" && len(candidateReturn.Keys) <= max {
+					return candidateReturn.Keys, "", nil
+				}
+				if len(candidateReturn.Keys) >= max {
+					sliced := make([]CacheKeyData, max)
+					copy(sliced, candidateReturn.Keys[:max])
+					return sliced, candidateReturn.Cursor, nil
+				}
+			}
 		}
 	}
 
@@ -16510,77 +18068,65 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 			query = query.Start(outputcursor)
 		}
 
-		// Skip page in query
 		errcnt := 0
-		cursorStr := inputcursor
-		var err error
 		for {
 			it := project.Dbclient.Run(ctx, query)
-
+			var iterErr error
 			for {
 				innerKey := CacheKeyData{}
-				_, err := it.Next(&innerKey)
-				if err != nil {
-					//log.Printf("[WARNING] Workflow iterator issue: %s", err)
+				_, iterErr = it.Next(&innerKey)
+				if iterErr != nil {
 					break
 				}
 
 				cacheKeys = append(cacheKeys, innerKey)
 			}
 
-			if err != iterator.Done {
-				//log.Printf("[ERROR] Failed fetching results for cache: %v", err)
-				//break
+			if iterErr != nil && iterErr != iterator.Done {
+				if errcnt == 0 && (strings.Contains(iterErr.Error(), "no matching index") || strings.Contains(iterErr.Error(), "not ready to serve")) {
+					log.Printf("[WARNING] No matching index for cache. Running without edit index: %s.", iterErr)
+					query = datastore.NewQuery(nameKey).Filter("OrgId =", orgId)
+					if len(category) > 0 {
+						query = query.Filter("category =", category)
+					} else {
+						query = query.Filter("category =", "")
+					}
+					query = query.Limit(max)
+					if inputcursor != "" {
+						if outputcursor, decErr := datastore.DecodeCursor(inputcursor); decErr == nil {
+							query = query.Start(outputcursor)
+						}
+					}
+					errcnt += 1
+					cacheKeys = []CacheKeyData{}
+					continue
+				}
 			}
 
 			if len(cacheKeys) >= max {
-				// Get next cursor and set it as the new cursor
-
 				nextCursor, err := it.Cursor()
 				if err != nil {
 					log.Printf("[ERROR] Cursorerror for cache: %s", err)
 				} else {
-					cursor = fmt.Sprintf("%s", nextCursor)
+					nextStr := fmt.Sprintf("%s", nextCursor)
+					if nextStr != inputcursor {
+						cursor = nextStr
+					}
 				}
-
-				break
 			}
-
-			// Get the cursor for the next page of results.
-			nextCursor, err := it.Cursor()
-			if err != nil {
-				if errcnt == 0 && (strings.Contains(err.Error(), "no matching index") || strings.Contains(err.Error(), "not ready to serve")) {
-					log.Printf("[WARNING] No matching index for cache. Running without edit index: %s.", err)
-					query = datastore.NewQuery(nameKey).Filter("OrgId =", orgId).Limit(max)
-					errcnt += 1
-					continue
-				}
-
-				log.Printf("[ERROR] Problem with cursor: %s", err)
-				break
-			} else {
-				nextStr := fmt.Sprintf("%s", nextCursor)
-				if cursorStr == nextStr {
-					break
-				}
-
-				cursorStr = nextStr
-				query = query.Start(nextCursor)
-
-				cursor = cursorStr
-				//cursorStr = nextCursor
-				//break
-			}
+			break
 		}
 	}
 
 	categories := []string{}
-	if len(category) > 0 && category != "default" {
-		categories = []string{category}
-	} else if len(category) == 0 || category == "default" {
-		for _, cacheKey := range cacheKeys {
-			if len(cacheKey.Category) > 0 && cacheKey.Category != "default" && !ArrayContains(categories, cacheKey.Category) {
-				categories = append(categories, cacheKey.Category)
+	if len(cacheKeys) > 0 {
+		if len(category) > 0 && category != "default" {
+			categories = []string{category}
+		} else if len(category) == 0 || category == "default" {
+			for _, cacheKey := range cacheKeys {
+				if len(cacheKey.Category) > 0 && cacheKey.Category != "default" && !ArrayContains(categories, cacheKey.Category) {
+					categories = append(categories, cacheKey.Category)
+				}
 			}
 		}
 	}
@@ -16636,6 +18182,15 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 					cursor = ""
 					if debug {
 						log.Printf("[DEBUG] Removing %d cache keys for category '%s' in org '%s' due to timeout settings. This is an auto-fix for stale cache keys. Running recursion.", len(deleteKeys), category, orgId)
+					}
+
+					for _, target := range getOrgCacheListCacheKeys(orgId, category) {
+						DeleteCache(ctx, target.key)
+					}
+					if len(category) > 0 {
+						for _, target := range getOrgCacheListCacheKeys(orgId, "") {
+							DeleteCache(ctx, target.key)
+						}
 					}
 
 					err = DeleteKeys(backgroundCtx, nameKey, deleteKeys)
@@ -16697,51 +18252,44 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 
 	}
 
-	foundOrg, err := GetOrg(ctx, orgId)
-	if err == nil && len(foundOrg.CreatorOrg) > 0 && foundOrg.CreatorOrg != orgId {
-		if parentOrgDepth >= 3 {
-			log.Printf("[ERROR] Reached maximum parent org lookup depth (%d) for org %s. Skipping parent org cache lookup to prevent infinite recursion.", parentOrgDepth, orgId)
-		} else {
-			parentOrg, err := GetOrg(ctx, foundOrg.CreatorOrg)
-			if err != nil {
-				if debug {
-					log.Printf("[DEBUG] Could not find parent org %s for org %s (possibly in different region): %s", foundOrg.CreatorOrg, orgId, err)
-				}
+	if category != "protected" {
+		foundOrg, err := GetOrg(ctx, orgId)
+		if err == nil && foundOrg != nil && len(foundOrg.CreatorOrg) > 0 && foundOrg.CreatorOrg != orgId {
+			if parentOrgDepth >= 3 {
+				log.Printf("[ERROR] Reached maximum parent org lookup depth (%d) for org %s. Skipping parent org cache lookup to prevent infinite recursion.", parentOrgDepth, orgId)
 			} else {
-				parentOrgCache, _, err := GetAllCacheKeys(ctx, parentOrg.Id, "", max, inputcursor, cleanupDepth, parentOrgDepth+1)
-				if err != nil {
+				parentOrg, err := GetOrg(ctx, foundOrg.CreatorOrg)
+				if err != nil || parentOrg == nil {
 					if debug {
-						log.Printf("[DEBUG] Failed getting parent org cache keys for org %s: %s", parentOrg.Id, err)
+						log.Printf("[DEBUG] Could not find parent org %s for org %s (possibly in different region): %s", foundOrg.CreatorOrg, orgId, err)
 					}
 				} else {
-					if debug {
-						//log.Printf("[DEBUG] Loaded %d parent org cache keys for org %s. Validating if child org %s should get the keys", len(parentOrgCache), parentOrg.Id, orgId)
-					}
-
-					for _, parentCache := range parentOrgCache {
-						/*
-							if debug && len(parentCache.SuborgDistribution) > 0 {
-								log.Printf("[DEBUG] Parent org %s keys: %#v", parentOrg.Id, parentCache.SuborgDistribution)
-							}
-						*/
-
-						if !ArrayContains(parentCache.SuborgDistribution, orgId) {
-							continue
+					parentOrgCache, _, err := GetAllCacheKeys(ctx, parentOrg.Id, category, max, inputcursor, cleanupDepth, parentOrgDepth+1)
+					if err != nil {
+						if debug {
+							log.Printf("[DEBUG] Failed getting parent org cache keys for org %s: %s", parentOrg.Id, err)
 						}
+					} else {
+						for _, parentCache := range parentOrgCache {
+							if !ArrayContains(parentCache.SuborgDistribution, orgId) {
+								continue
+							}
 
-						// Clean up just in case
-						parentCache.PublicAuthorization = ""
-						parentCache.SuborgDistribution = []string{orgId}
-						cacheKeys = append(cacheKeys, parentCache)
+							// Clean up just in case
+							parentCache.PublicAuthorization = ""
+							parentCache.SuborgDistribution = []string{orgId}
+							cacheKeys = append(cacheKeys, parentCache)
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// Only cache if NO cursor at all.
-	// Otherwise we need to track and clean up all cursors(?)
 	if project.CacheDb && !skipCache {
+		if cacheKeys == nil {
+			cacheKeys = []CacheKeyData{}
+		}
 		cacheReturn = CacheReturn{
 			Cursor: cursor,
 			Keys:   cacheKeys,
@@ -16753,7 +18301,7 @@ func GetAllCacheKeys(ctx context.Context, orgId string, category string, max int
 			return cacheKeys, cursor, nil
 		}
 
-		err = SetCache(ctx, cacheKey, newcache, 5)
+		err = SetCache(ctx, cacheKey, newcache, orgCacheListTTLMinutes)
 		if err != nil {
 			log.Printf("[WARNING] Failed updating cache keys cache: %s", err)
 		}
@@ -18198,11 +19746,16 @@ func GetWorkflowRunsBySearch(ctx context.Context, orgId string, search WorkflowS
 
 		//return executions, "", errors.New("Not implemented yet")
 	} else {
-		query := datastore.NewQuery(nameKey).Filter("execution_org=", orgId).Order("-started_at").Limit(5)
+		pageSize := 5
+		if search.Light {
+			pageSize = maxLimit
+		}
+
+		query := datastore.NewQuery(nameKey).Filter("execution_org=", orgId).Order("-started_at").Limit(pageSize)
 
 		// This is a trick for SupportAccess users
 		if len(orgId) == 0 {
-			query = datastore.NewQuery(nameKey).Order("-started_at").Limit(5)
+			query = datastore.NewQuery(nameKey).Order("-started_at").Limit(pageSize)
 		}
 
 		if len(search.WorkflowId) > 0 {
@@ -18400,7 +19953,7 @@ func GetWorkflowRunsBySearch(ctx context.Context, orgId string, search WorkflowS
 			continue
 		}
 
-		if execution.Status == "EXECUTING" {
+		if execution.Status == "EXECUTING" && !search.Light {
 			// Get the right one from cache
 			newexec, err := GetWorkflowExecution(ctx, execution.ExecutionId)
 			if err == nil {
@@ -18849,10 +20402,21 @@ func SetDatastoreNGramItem(ctx context.Context, key string, ngramItem *NGramItem
 			return err
 		}
 	} else {
-		key := datastore.NameKey(nameKey, key, nil)
-		if _, err := project.Dbclient.Put(ctx, key, ngramItem); err != nil {
-			log.Printf("[ERROR] Failed adding ngramkey with ID %s: %s", key, err)
-			return err
+		var putErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					putErr = errors.New("datastore client not initialized or closed")
+				}
+			}()
+			key := datastore.NameKey(nameKey, key, nil)
+			if _, err := project.Dbclient.Put(ctx, key, ngramItem); err != nil {
+				log.Printf("[ERROR] Failed adding ngramkey with ID %s: %s", key, err)
+				putErr = err
+			}
+		}()
+		if putErr != nil {
+			return putErr
 		}
 	}
 
@@ -19115,14 +20679,24 @@ func GetDatastoreNGramItem(ctx context.Context, key string) (*NGramItem, error) 
 		ngramItem = &wrapped.Source
 	} else {
 		// Get the ngram item from the datastore
-		getNgramKey := datastore.NameKey(nameKey, key, nil)
-		if err := project.Dbclient.Get(ctx, getNgramKey, ngramItem); err != nil {
-			if strings.Contains(err.Error(), `cannot load field`) {
-				log.Printf("[ERROR] Error in ngramitem loading. Migrating ngramitems to new handler (1): %s", err)
-				err = nil
-			} else {
-				return ngramItem, err
+		var getErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					getErr = errors.New("datastore client not initialized or closed")
+				}
+			}()
+			getNgramKey := datastore.NameKey(nameKey, key, nil)
+			if err := project.Dbclient.Get(ctx, getNgramKey, ngramItem); err != nil {
+				if strings.Contains(err.Error(), `cannot load field`) {
+					log.Printf("[ERROR] Error in ngramitem loading. Migrating ngramitems to new handler (1): %s", err)
+				} else {
+					getErr = err
+				}
 			}
+		}()
+		if getErr != nil {
+			return ngramItem, getErr
 		}
 	}
 
@@ -19871,8 +21445,141 @@ func DeleteOAuthClient(ctx context.Context, id string) error {
 	return DeleteKey(ctx, "oauth_clients", id)
 }
 
+func getOAuthTokenRotation(ctx context.Context, key string) (rotation *oauthTokenRotation, err error) {
+	defer func() {
+		if recover() != nil {
+			rotation, err = nil, errors.New("OAuth rotation storage is not initialized")
+		}
+	}()
+	rotation = &oauthTokenRotation{}
+	if project.DbType == "opensearch" {
+		response, getErr := project.Es.Document.Get(ctx, opensearchapi.DocumentGetReq{
+			Index: strings.ToLower(GetESIndexPrefix("oauth_token_rotations")), DocumentID: key,
+		})
+		if response != nil && response.Inspect().Response != nil {
+			if response.Inspect().Response.Body != nil {
+				defer response.Inspect().Response.Body.Close()
+			}
+			if response.Inspect().Response.StatusCode == http.StatusNotFound {
+				return nil, nil
+			}
+		}
+		if getErr != nil {
+			return nil, getErr
+		}
+		if err := json.Unmarshal(response.Source, rotation); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := project.Dbclient.Get(ctx, datastore.NameKey("oauth_token_rotations", key, nil), rotation); err != nil {
+			if err == datastore.ErrNoSuchEntity {
+				return nil, nil
+			}
+			return nil, err
+		}
+	}
+	return rotation, nil
+}
+
+// Create chooses a single replacement. Later updates only advance completion/revocation.
+func saveOAuthTokenRotation(ctx context.Context, key string, proposed oauthTokenRotation, create bool) (rotation *oauthTokenRotation, err error) {
+	defer func() {
+		if recover() != nil {
+			rotation, err = nil, errors.New("OAuth rotation storage is not initialized")
+		}
+	}()
+	if project.DbType == "opensearch" {
+		index := strings.ToLower(GetESIndexPrefix("oauth_token_rotations"))
+		if create {
+			data, marshalErr := json.Marshal(proposed)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			response, writeErr := project.Es.Index(ctx, opensearchapi.IndexReq{
+				Index: index, DocumentID: key, Body: bytes.NewReader(data),
+				Params: opensearchapi.IndexParams{OpType: "create", Refresh: "true"},
+			})
+			if response != nil && response.Inspect().Response != nil {
+				if response.Inspect().Response.Body != nil {
+					defer response.Inspect().Response.Body.Close()
+				}
+				if response.Inspect().Response.StatusCode == http.StatusConflict {
+					return getOAuthTokenRotation(ctx, key)
+				}
+			}
+			if writeErr != nil {
+				// A timed-out write may have committed. Read the decision before retrying.
+				if saved, readErr := getOAuthTokenRotation(ctx, key); readErr == nil && saved != nil {
+					return saved, nil
+				}
+				return nil, writeErr
+			}
+			return &proposed, nil
+		}
+		data, _ := json.Marshal(map[string]interface{}{"script": map[string]interface{}{
+			"source": "if (params.revoked) { ctx._source.revoked = true; } if (params.completed_at > 0 && ctx._source.completed_at == 0) { ctx._source.completed_at = params.completed_at; }",
+			"params": map[string]interface{}{"revoked": proposed.Revoked, "completed_at": proposed.CompletedAt},
+		}})
+		retries := 5
+		response, writeErr := project.Es.Update(ctx, opensearchapi.UpdateReq{
+			Index: index, DocumentID: key, Body: bytes.NewReader(data),
+			Params: opensearchapi.UpdateParams{Refresh: "true", RetryOnConflict: &retries},
+		})
+		if response != nil && response.Inspect().Response != nil {
+			if response.Inspect().Response.Body != nil {
+				defer response.Inspect().Response.Body.Close()
+			}
+		}
+		if writeErr != nil {
+			if saved, readErr := getOAuthTokenRotation(ctx, key); readErr == nil && saved != nil &&
+				(!proposed.Revoked || saved.Revoked) && (proposed.CompletedAt == 0 || saved.CompletedAt != 0) {
+				return saved, nil
+			}
+			return nil, writeErr
+		}
+		return getOAuthTokenRotation(ctx, key)
+	}
+	keyRef := datastore.NameKey("oauth_token_rotations", key, nil)
+	_, err = project.Dbclient.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
+		current := &oauthTokenRotation{}
+		if readErr := tx.Get(keyRef, current); readErr != nil {
+			if readErr != datastore.ErrNoSuchEntity || !create {
+				return readErr
+			}
+			current = &proposed
+		} else if !create {
+			if (!proposed.Revoked || current.Revoked) && (proposed.CompletedAt == 0 || current.CompletedAt != 0) {
+				rotation = current
+				return nil
+			}
+			current.Revoked = current.Revoked || proposed.Revoked
+			if current.CompletedAt == 0 {
+				current.CompletedAt = proposed.CompletedAt
+			}
+		} else {
+			rotation = current
+			return nil
+		}
+		if _, writeErr := tx.Put(keyRef, current); writeErr != nil {
+			return writeErr
+		}
+		rotation = current
+		return nil
+	})
+	if err != nil {
+		if saved, readErr := getOAuthTokenRotation(ctx, key); readErr == nil && saved != nil {
+			if create || ((!proposed.Revoked || saved.Revoked) && (proposed.CompletedAt == 0 || saved.CompletedAt != 0)) {
+				return saved, nil
+			}
+		}
+		return nil, err
+	}
+	return rotation, nil
+}
+
 // SetOAuthToken persists an OAuthToken in OpenSearch (onprem) or Datastore (cloud).
-func SetOAuthToken(ctx context.Context, token OAuthToken) error {
+// createOnly is used by refresh recovery to preserve an already-issued replacement.
+func SetOAuthToken(ctx context.Context, token OAuthToken, createOnly ...bool) error {
 	nameKey := "oauth_tokens"
 	if len(token.AccessToken) == 0 {
 		return errors.New("access token cannot be empty")
@@ -19887,6 +21594,39 @@ func SetOAuthToken(ctx context.Context, token OAuthToken) error {
 	data, err := json.Marshal(token)
 	if err != nil {
 		log.Printf("[ERROR] Failed marshalling OAuth token: %s", err)
+		return err
+	}
+	if len(createOnly) > 0 && createOnly[0] {
+		// Crash recovery may race a completed request. Never overwrite its token or cache.
+		if project.DbType == "opensearch" {
+			response, writeErr := project.Es.Index(ctx, opensearchapi.IndexReq{
+				Index: strings.ToLower(GetESIndexPrefix(nameKey)), DocumentID: token.AccessToken, Body: bytes.NewReader(data),
+				Params: opensearchapi.IndexParams{OpType: "create", Refresh: "true"},
+			})
+			if response != nil && response.Inspect().Response != nil {
+				if response.Inspect().Response.Body != nil {
+					defer response.Inspect().Response.Body.Close()
+				}
+				if response.Inspect().Response.StatusCode == http.StatusConflict {
+					return nil
+				}
+			}
+			return writeErr
+		}
+		key := datastore.NameKey(nameKey, token.AccessToken, nil)
+		_, err := project.Dbclient.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
+			var existing OAuthToken
+			if err := tx.Get(key, &existing); err != datastore.ErrNoSuchEntity {
+				return err
+			}
+			_, err := tx.Put(key, &token)
+			return err
+		})
+		if err != nil {
+			if existing, readErr := GetOAuthToken(ctx, token.AccessToken); readErr == nil && existing != nil {
+				return nil
+			}
+		}
 		return err
 	}
 
@@ -19911,7 +21651,7 @@ func SetOAuthToken(ctx context.Context, token OAuthToken) error {
 				putErr = err
 			}
 		}()
-		if putErr != nil && !project.CacheDb {
+		if putErr != nil && (!project.CacheDb || token.RotationKey != "") {
 			return putErr
 		}
 	}
@@ -19926,6 +21666,45 @@ func SetOAuthToken(ctx context.Context, token OAuthToken) error {
 		if len(token.RefreshToken) > 0 {
 			refreshCacheKey := fmt.Sprintf("oauth_refresh_%s", token.RefreshToken)
 			_ = SetCache(ctx, refreshCacheKey, []byte(token.AccessToken), int32(token.ExpiresIn))
+		}
+
+		// Maintain cache-backed index lists for org and user lookups
+		if len(token.OrgId) > 0 {
+			orgIndexKey := fmt.Sprintf("oauth_tokens_org_%s", token.OrgId)
+			var orgTokenIds []string
+			if raw, cErr := GetCache(ctx, orgIndexKey); cErr == nil && raw != nil {
+				switch v := raw.(type) {
+				case []byte:
+					_ = json.Unmarshal(v, &orgTokenIds)
+				case string:
+					_ = json.Unmarshal([]byte(v), &orgTokenIds)
+				}
+			}
+			if !ArrayContains(orgTokenIds, token.AccessToken) {
+				orgTokenIds = append(orgTokenIds, token.AccessToken)
+				if idxBytes, mErr := json.Marshal(orgTokenIds); mErr == nil {
+					_ = SetCache(ctx, orgIndexKey, idxBytes, int32(token.ExpiresIn))
+				}
+			}
+		}
+
+		if len(token.UserId) > 0 {
+			userIndexKey := fmt.Sprintf("oauth_tokens_user_%s", token.UserId)
+			var userTokenIds []string
+			if raw, cErr := GetCache(ctx, userIndexKey); cErr == nil && raw != nil {
+				switch v := raw.(type) {
+				case []byte:
+					_ = json.Unmarshal(v, &userTokenIds)
+				case string:
+					_ = json.Unmarshal([]byte(v), &userTokenIds)
+				}
+			}
+			if !ArrayContains(userTokenIds, token.AccessToken) {
+				userTokenIds = append(userTokenIds, token.AccessToken)
+				if idxBytes, mErr := json.Marshal(userTokenIds); mErr == nil {
+					_ = SetCache(ctx, userIndexKey, idxBytes, int32(token.ExpiresIn))
+				}
+			}
 		}
 	}
 
@@ -19957,6 +21736,15 @@ func GetOAuthToken(ctx context.Context, accessToken string) (*OAuthToken, error)
 				if err := json.Unmarshal(rawBytes, &token); err == nil && len(token.AccessToken) > 0 {
 					if !token.ExpiresAt.IsZero() && time.Now().After(token.ExpiresAt) {
 						return nil, errors.New("OAuth token has expired")
+					}
+					if token.RotationKey != "" {
+						rotation, rotationErr := getOAuthTokenRotation(ctx, token.RotationKey)
+						if rotationErr != nil {
+							return nil, errors.New("OAuth rotation storage unavailable")
+						}
+						if rotation == nil || rotation.Revoked || rotation.Token.AccessToken != token.AccessToken {
+							return nil, errors.New("OAuth token doesn't exist")
+						}
 					}
 					return &token, nil
 				}
@@ -20025,6 +21813,15 @@ func GetOAuthToken(ctx context.Context, accessToken string) (*OAuthToken, error)
 
 	if !token.ExpiresAt.IsZero() && time.Now().After(token.ExpiresAt) {
 		return nil, errors.New("OAuth token has expired")
+	}
+	if token.RotationKey != "" {
+		rotation, rotationErr := getOAuthTokenRotation(ctx, token.RotationKey)
+		if rotationErr != nil {
+			return nil, errors.New("OAuth rotation storage unavailable")
+		}
+		if rotation == nil || rotation.Revoked || rotation.Token.AccessToken != token.AccessToken {
+			return nil, errors.New("OAuth token doesn't exist")
+		}
 	}
 
 	if project.CacheDb {
@@ -20109,7 +21906,7 @@ func GetOAuthTokenByRefreshToken(ctx context.Context, refreshToken string) (*OAu
 			if !token.ExpiresAt.IsZero() && time.Now().After(token.ExpiresAt) {
 				return nil, errors.New("OAuth token has expired")
 			}
-			return &token, nil
+			return GetOAuthToken(ctx, token.AccessToken)
 		}
 	} else {
 		var tokens []OAuthToken
@@ -20137,7 +21934,7 @@ func GetOAuthTokenByRefreshToken(ctx context.Context, refreshToken string) (*OAu
 			return nil, getErr
 		}
 		if len(tokens) > 0 {
-			return &tokens[0], nil
+			return GetOAuthToken(ctx, tokens[0].AccessToken)
 		}
 	}
 
@@ -20145,8 +21942,31 @@ func GetOAuthTokenByRefreshToken(ctx context.Context, refreshToken string) (*OAu
 }
 
 // DeleteOAuthToken removes an OAuthToken from storage and cache.
-func DeleteOAuthToken(ctx context.Context, accessToken string) error {
+// Normal rotation cleanup passes rotating=true; explicit revocation also cancels outgoing rotations.
+func DeleteOAuthToken(ctx context.Context, accessToken string, rotating ...bool) error {
 	token, err := GetOAuthToken(ctx, accessToken)
+	if err != nil && err.Error() != "OAuth token doesn't exist" && err.Error() != "OAuth token not found" &&
+		err.Error() != "OAuth token has expired" && !strings.HasPrefix(err.Error(), "status: 404,") {
+		return err
+	}
+	if token != nil && token.RefreshToken != "" && (len(rotating) == 0 || !rotating[0]) {
+		// Stop an in-flight refresh from producing another token after explicit revocation.
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte(token.RefreshToken)))
+		outgoing, writeErr := saveOAuthTokenRotation(ctx, key, oauthTokenRotation{Revoked: true}, true)
+		if writeErr != nil {
+			return writeErr
+		}
+		if outgoing != nil && !outgoing.Revoked {
+			if _, err := saveOAuthTokenRotation(ctx, key, oauthTokenRotation{Revoked: true}, false); err != nil {
+				return err
+			}
+		}
+	}
+	if token != nil && token.RotationKey != "" {
+		if _, err := saveOAuthTokenRotation(ctx, token.RotationKey, oauthTokenRotation{Revoked: true}, false); err != nil {
+			return err
+		}
+	}
 	if err == nil && token != nil && len(token.RefreshToken) > 0 {
 		_ = DeleteKey(ctx, "oauth_refresh", token.RefreshToken)
 	}
@@ -20165,8 +21985,8 @@ func GetOAuthTokensByOrg(ctx context.Context, orgId string) ([]OAuthToken, error
 	if project.DbType == "opensearch" {
 		query := map[string]interface{}{
 			"query": map[string]interface{}{
-				"term": map[string]interface{}{
-					"org_id.keyword": orgId,
+				"match": map[string]interface{}{
+					"org_id": orgId,
 				},
 			},
 			"size": 100,
@@ -20177,10 +21997,16 @@ func GetOAuthTokensByOrg(ctx context.Context, orgId string) ([]OAuthToken, error
 			Body:    bytes.NewReader(queryBytes),
 		})
 		if err != nil {
+			if strings.Contains(err.Error(), "index_not_found_exception") {
+				return tokens, nil
+			}
 			return nil, err
 		}
 		res := resp.Inspect().Response
 		defer res.Body.Close()
+		if res.StatusCode == 404 {
+			return tokens, nil
+		}
 
 		var searchResp struct {
 			Hits struct {
@@ -20189,6 +22015,9 @@ func GetOAuthTokensByOrg(ctx context.Context, orgId string) ([]OAuthToken, error
 		}
 		if err := json.NewDecoder(res.Body).Decode(&searchResp); err == nil {
 			for _, hit := range searchResp.Hits.Hits {
+				if hit.Source.OrgId != orgId {
+					continue
+				}
 				if hit.Source.ExpiresAt.IsZero() || time.Now().Before(hit.Source.ExpiresAt) {
 					tokens = append(tokens, hit.Source)
 				}
@@ -20212,7 +22041,38 @@ func GetOAuthTokensByOrg(ctx context.Context, orgId string) ([]OAuthToken, error
 		}
 	}
 
-	return tokens, nil
+	if len(tokens) == 0 && project.CacheDb {
+		orgIndexKey := fmt.Sprintf("oauth_tokens_org_%s", orgId)
+		if raw, cErr := GetCache(ctx, orgIndexKey); cErr == nil && raw != nil {
+			var tokenIds []string
+			switch v := raw.(type) {
+			case []byte:
+				_ = json.Unmarshal(v, &tokenIds)
+			case string:
+				_ = json.Unmarshal([]byte(v), &tokenIds)
+			}
+			for _, tid := range tokenIds {
+				if tok, tErr := GetOAuthToken(ctx, tid); tErr == nil && tok != nil && len(tok.AccessToken) > 0 {
+					tokens = append(tokens, *tok)
+				}
+			}
+		}
+	}
+
+	activeTokens := tokens[:0]
+	for _, token := range tokens {
+		if token.RotationKey != "" {
+			rotation, err := getOAuthTokenRotation(ctx, token.RotationKey)
+			if err != nil {
+				return nil, err
+			}
+			if rotation == nil || rotation.Revoked || rotation.Token.AccessToken != token.AccessToken {
+				continue
+			}
+		}
+		activeTokens = append(activeTokens, token)
+	}
+	return activeTokens, nil
 }
 
 // GetOAuthTokensByUser retrieves all active OAuth tokens issued to a specific user.
@@ -20227,8 +22087,8 @@ func GetOAuthTokensByUser(ctx context.Context, userId string) ([]OAuthToken, err
 	if project.DbType == "opensearch" {
 		query := map[string]interface{}{
 			"query": map[string]interface{}{
-				"term": map[string]interface{}{
-					"user_id.keyword": userId,
+				"match": map[string]interface{}{
+					"user_id": userId,
 				},
 			},
 			"size": 100,
@@ -20239,10 +22099,16 @@ func GetOAuthTokensByUser(ctx context.Context, userId string) ([]OAuthToken, err
 			Body:    bytes.NewReader(queryBytes),
 		})
 		if err != nil {
+			if strings.Contains(err.Error(), "index_not_found_exception") {
+				return tokens, nil
+			}
 			return nil, err
 		}
 		res := resp.Inspect().Response
 		defer res.Body.Close()
+		if res.StatusCode == 404 {
+			return tokens, nil
+		}
 
 		var searchResp struct {
 			Hits struct {
@@ -20251,6 +22117,9 @@ func GetOAuthTokensByUser(ctx context.Context, userId string) ([]OAuthToken, err
 		}
 		if err := json.NewDecoder(res.Body).Decode(&searchResp); err == nil {
 			for _, hit := range searchResp.Hits.Hits {
+				if hit.Source.UserId != userId {
+					continue
+				}
 				if hit.Source.ExpiresAt.IsZero() || time.Now().Before(hit.Source.ExpiresAt) {
 					tokens = append(tokens, hit.Source)
 				}
@@ -20274,7 +22143,38 @@ func GetOAuthTokensByUser(ctx context.Context, userId string) ([]OAuthToken, err
 		}
 	}
 
-	return tokens, nil
+	if len(tokens) == 0 && project.CacheDb {
+		userIndexKey := fmt.Sprintf("oauth_tokens_user_%s", userId)
+		if raw, cErr := GetCache(ctx, userIndexKey); cErr == nil && raw != nil {
+			var tokenIds []string
+			switch v := raw.(type) {
+			case []byte:
+				_ = json.Unmarshal(v, &tokenIds)
+			case string:
+				_ = json.Unmarshal([]byte(v), &tokenIds)
+			}
+			for _, tid := range tokenIds {
+				if tok, tErr := GetOAuthToken(ctx, tid); tErr == nil && tok != nil && len(tok.AccessToken) > 0 {
+					tokens = append(tokens, *tok)
+				}
+			}
+		}
+	}
+
+	activeTokens := tokens[:0]
+	for _, token := range tokens {
+		if token.RotationKey != "" {
+			rotation, err := getOAuthTokenRotation(ctx, token.RotationKey)
+			if err != nil {
+				return nil, err
+			}
+			if rotation == nil || rotation.Revoked || rotation.Token.AccessToken != token.AccessToken {
+				continue
+			}
+		}
+		activeTokens = append(activeTokens, token)
+	}
+	return activeTokens, nil
 }
 
 // SetOAuthAuthCode persists a temporary authorization code in OpenSearch (onprem) or Datastore (cloud).

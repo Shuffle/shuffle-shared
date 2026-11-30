@@ -442,8 +442,9 @@ type DailyStatistics struct {
 	ChildOrgAgentExecutionsFailed     int64 `json:"child_org_agent_executions_failed" datastore:"child_org_agent_executions_failed"`
 	ChildOrgAgentCachedTokens         int64 `json:"child_org_agent_cached_tokens" datastore:"child_org_agent_cached_tokens"`
 
-	ApiUsage int64      `json:"api_usage" datastore:"api_usage"`
-	AppUsage []AppUsage `json:"app_usage" datastore:"app_usage"`
+	ApiUsage      int64      `json:"api_usage" datastore:"api_usage"`
+	OAuthApiUsage int64      `json:"oauth_api_usage" datastore:"oauth_api_usage"`
+	AppUsage      []AppUsage `json:"app_usage" datastore:"app_usage"`
 
 	Additions []AdditionalUseConfig `json:"additions,omitempty" datastore:"additions"`
 }
@@ -515,6 +516,7 @@ type ExecutionInfo struct {
 	TotalChildOrgEmailUsage                int64 `json:"total_child_org_email_usage" datastore:"total_child_org_email_usage"`
 
 	MonthlyApiUsage                          int64 `json:"monthly_api_usage,omitempty" datastore:"monthly_api_usage"`
+	MonthlyOAuthApiUsage                     int64 `json:"monthly_oauth_api_usage,omitempty" datastore:"monthly_oauth_api_usage"`
 	MonthlyChildAppExecutions                int64 `json:"monthly_child_app_executions,omitempty" datastore:"monthly_child_app_executions"`
 	MonthlyAppExecutions                     int64 `json:"monthly_app_executions,omitempty" datastore:"monthly_app_executions"`
 	MonthlyAppExecutionsFailed               int64 `json:"monthly_app_executions_failed,omitempty" datastore:"monthly_app_executions_failed"`
@@ -617,8 +619,10 @@ type ExecutionInfo struct {
 	AnnualChildAppExecutions int64 `json:"annual_child_app_executions,omitempty" datastore:"annual_child_app_executions"`
 
 	// These are just here in case we get use of them
-	TotalApiUsage int64 `json:"total_api_usage" datastore:"total_api_usage"`
-	DailyApiUsage int64 `json:"daily_api_usage" datastore:"daily_api_usage"`
+	TotalApiUsage      int64 `json:"total_api_usage" datastore:"total_api_usage"`
+	DailyApiUsage      int64 `json:"daily_api_usage" datastore:"daily_api_usage"`
+	TotalOAuthApiUsage int64 `json:"total_oauth_api_usage" datastore:"total_oauth_api_usage"`
+	DailyOAuthApiUsage int64 `json:"daily_oauth_api_usage" datastore:"daily_oauth_api_usage"`
 
 	// Store only deleted tenants here. So it doesn't grow out of 1MB datastore limit
 	Tenants   []Tenants   `json:"tenants" datastore:"tenants"`
@@ -787,19 +791,49 @@ type DeviceNotificationPreferences struct {
 	CriticalPager bool `json:"critical_pager"` // Critical downtime siren alerts
 	AgentRequests bool `json:"agent_requests"` // AI agent human-in-the-loop approvals
 	GeneralAlerts bool `json:"general_alerts"` // General FYI updates & reports
+
+	// Optional per-type tenant (org_id) routing rules. By default (when empty), all tenants are enabled.
+	CriticalPagerOrgs         []string `datastore:",omitempty" json:"critical_pager_orgs,omitempty"`
+	AgentRequestsOrgs         []string `datastore:",omitempty" json:"agent_requests_orgs,omitempty"`
+	GeneralAlertsOrgs         []string `datastore:",omitempty" json:"general_alerts_orgs,omitempty"`
+	CriticalPagerDisabledOrgs []string `datastore:",omitempty" json:"critical_pager_disabled_orgs,omitempty"`
+	AgentRequestsDisabledOrgs []string `datastore:",omitempty" json:"agent_requests_disabled_orgs,omitempty"`
+	GeneralAlertsDisabledOrgs []string `datastore:",omitempty" json:"general_alerts_disabled_orgs,omitempty"`
 }
 
 type Device struct {
-	ID          string                        `json:"id"`                    // Unique device identifier
-	Token       string                        `json:"token"`                 // FCM registration token
-	Platform    string                        `json:"platform"`              // "ios", "android", "web", "desktop"
-	DeviceName  string                        `json:"device_name,omitempty"` // e.g., "iPhone 16 Pro", "Chrome macOS"
-	AppVersion  string                        `json:"app_version,omitempty"` // App version
-	Preferences DeviceNotificationPreferences `json:"preferences"`           // Granular notification settings
+	ID          string                        `json:"id"`                                         // Unique device identifier
+	Token       string                        `datastore:",noindex" json:"token"`                 // FCM registration token
+	Platform    string                        `json:"platform"`                                   // "ios", "android", "web", "desktop"
+	Region      string                        `datastore:",omitempty" json:"region,omitempty"`     // Cloud region (e.g. "shuffler", "uk", "eu") for unique Device+Region connections
+	DeviceName  string                        `datastore:",omitempty" json:"device_name,omitempty"` // e.g., "iPhone 16 Pro", "Chrome macOS"
+	AppVersion  string                        `datastore:",omitempty" json:"app_version,omitempty"` // App version
+	Preferences    DeviceNotificationPreferences `json:"preferences"`                                     // Granular notification settings
+	Action         string                        `datastore:"-" json:"action,omitempty"`                  // Optional transient action, e.g. "unregister"
+	WebhookEnabled bool                          `datastore:"webhook_enabled" json:"webhook_enabled,omitempty"`
+	WebhookToken   string                        `datastore:"webhook_token,noindex" json:"webhook_token,omitempty"`
 
 	CreatedAt  int64 `json:"created_at"`   // Registration timestamp
 	EditedAt   int64 `json:"edited_at"`    // Last updated timestamp
 	LastSeenAt int64 `json:"last_seen_at"` // Last active timestamp
+}
+
+// HybridUserDevices stores devices synced from an on-prem/hybrid user scoped to a Cloud Sync org.
+type HybridUserDevices struct {
+	ID      string   `json:"id" datastore:"id"`
+	OrgID   string   `json:"org_id" datastore:"org_id"`
+	UserID  string   `json:"user_id" datastore:"user_id"`
+	Devices []Device `json:"devices" datastore:"devices"`
+}
+
+// DeviceWebhookIndex maps a sha256-hashed unauthenticated mobile device webhook token to its owner and device.
+type DeviceWebhookIndex struct {
+	ID        string `json:"id" datastore:"id"`
+	UserID    string `json:"user_id" datastore:"user_id"`
+	OrgID     string `json:"org_id" datastore:"org_id"`
+	DeviceID  string `json:"device_id" datastore:"device_id"`
+	Enabled   bool   `json:"enabled" datastore:"enabled"`
+	CreatedAt int64  `json:"created_at" datastore:"created_at"`
 }
 
 type User struct {
@@ -813,6 +847,7 @@ type User struct {
 	Roles                []string      `datastore:"roles" json:"roles"`
 	VerificationToken    string        `datastore:"verification_token" json:"verification_token"`
 	ApiKey               string        `datastore:"apikey" json:"apikey"`
+	RolloverApiKey       string        `datastore:"rollover_apikey" json:"rollover_apikey,omitempty"`
 	ResetReference       string        `datastore:"reset_reference" json:"reset_reference"`
 	Executions           ExecutionInfo `datastore:"executions" json:"executions"`
 	Limits               UserLimits    `datastore:"limits" json:"limits,omitempty"`
@@ -845,8 +880,9 @@ type User struct {
 	EthInfo  EthInfo   `datastore:"eth_info" json:"eth_info"`
 	SSOInfos []SSOInfo `datastore:"sso_infos" json:"sso_infos"`
 
-	ProvisionedByOrg string `datastore:"provisioned_by_org" json:"provisioned_by_org"`
+	ProvisionedByOrg string   `datastore:"provisioned_by_org" json:"provisioned_by_org"`
 	AllowedApps      []string `json:"allowed_apps,omitempty" datastore:"allowed_apps,omitempty"`
+	AllowedTools     []string `json:"allowed_tools,omitempty" datastore:"allowed_tools,omitempty"`
 	OAuthScope       string   `json:"oauth_scope,omitempty" datastore:"oauth_scope,omitempty"`
 }
 
@@ -1426,14 +1462,15 @@ type CacheKeyDataMini struct {
 }
 
 type CacheKeyDataFallback struct {
-	OrgId    string   `json:"org_id,omitempty" datastore:"OrgId"`
-	Key      string   `json:"key" datastore:"Key"`
-	Value    any      `json:"value" datastore:"Value,noindex"`
-	Category string   `json:"category" datastore:"category"`
-	Tags     []string `json:"tags,omitempty" datastore:"tags"`
-
-	Enrichments []Observable `json:"enrichments,omitempty" datastore:"enrichments,noindex"`
-	RBAC        *RBAC        `json:"rbac,omitempty" datastore:"rbac,noindex"`
+	OrgId               string       `json:"org_id,omitempty" datastore:"OrgId"`
+	Key                 string       `json:"key" datastore:"Key"`
+	Value               any          `json:"value" datastore:"Value,noindex"`
+	Category            string       `json:"category" datastore:"category"`
+	Tags                []string     `json:"tags,omitempty" datastore:"tags"`
+	IgnoreSecurityRules bool         `json:"ignore_security_rules,omitempty" datastore:"ignore_security_rules,noindex"`
+	SuborgDistribution  []string     `json:"suborg_distribution,omitempty" datastore:"suborg_distribution"`
+	Enrichments         []Observable `json:"enrichments,omitempty" datastore:"enrichments,noindex"`
+	RBAC                *RBAC        `json:"rbac,omitempty" datastore:"rbac,noindex"`
 }
 
 type CacheKeyData struct {
@@ -1786,6 +1823,8 @@ type Comment struct {
 	Height          int64  `json:"height" datastore:"height"`
 	Color           string `json:"color" datastore:"color"`
 	BackgroundColor string `json:"backgroundcolor" datastore:"backgroundcolor"`
+	BackgroundImage   string `json:"backgroundimage" datastore:"backgroundimage"`
+	TextJustification string `json:"textJustification" datastore:"textJustification"`
 	Position        struct {
 		X float64 `json:"x" datastore:"x"`
 		Y float64 `json:"y" datastore:"y"`
@@ -3131,11 +3170,38 @@ type FileWrapper struct {
 	Source      File   `json:"_source"`
 }
 
+type OAuthRawSource struct {
+	ClientID         string   `json:"client_id,omitempty"`
+	RawClientName    string   `json:"raw_client_name,omitempty"`
+	RawRedirectURI   string   `json:"raw_redirect_uri,omitempty"`
+	RawRedirectURIs  []string `json:"raw_redirect_uris,omitempty"`
+	RegisteredURIs   []string `json:"registered_uris,omitempty"`
+	RawClientURI     string   `json:"raw_client_uri,omitempty"`
+	RawLogoURI       string   `json:"raw_logo_uri,omitempty"`
+	SoftwareID       string   `json:"software_id,omitempty"`
+	SoftwareVersion  string   `json:"software_version,omitempty"`
+	UserAgent        string   `json:"user_agent,omitempty"`
+	TokenUserAgent   string   `json:"token_user_agent,omitempty"`
+	Origin           string   `json:"origin,omitempty"`
+	RemoteAddr       string   `json:"remote_addr,omitempty"`
+	TokenRemoteAddr  string   `json:"token_remote_addr,omitempty"`
+	MCPClientName    string   `json:"mcp_client_name,omitempty"`
+	MCPClientVersion string   `json:"mcp_client_version,omitempty"`
+	MCPClientVer     string   `json:"mcp_client_ver,omitempty"`
+	MCPUserAgent     string   `json:"mcp_user_agent,omitempty"`
+	IsDynamic        bool     `json:"is_dynamic,omitempty"`
+	AuthMethod       string   `json:"auth_method,omitempty"`
+}
+
 type OAuthClient struct {
 	ID                      string   `json:"id" datastore:"id"`
 	ClientID                string   `json:"client_id" datastore:"client_id"`
 	ClientSecret            string   `json:"client_secret,omitempty" datastore:"client_secret,noindex"`
 	ClientName              string   `json:"client_name" datastore:"client_name"`
+	ClientURI               string   `json:"client_uri,omitempty" datastore:"client_uri"`
+	LogoURI                 string   `json:"logo_uri,omitempty" datastore:"logo_uri"`
+	SoftwareID              string   `json:"software_id,omitempty" datastore:"software_id"`
+	SoftwareVersion         string   `json:"software_version,omitempty" datastore:"software_version"`
 	RedirectUris            []string `json:"redirect_uris" datastore:"redirect_uris"`
 	GrantTypes              []string `json:"grant_types" datastore:"grant_types"`
 	ResponseTypes           []string `json:"response_types" datastore:"response_types"`
@@ -3145,6 +3211,27 @@ type OAuthClient struct {
 	UserId                  string   `json:"user_id,omitempty" datastore:"user_id"`
 	CreatedAt               int64    `json:"created_at" datastore:"created_at"`
 	IsDynamic               bool     `json:"is_dynamic" datastore:"is_dynamic"`
+	VendorID                string   `json:"vendor_id,omitempty" datastore:"vendor_id"`
+	VendorName              string   `json:"vendor_name,omitempty" datastore:"vendor_name"`
+	ImageID                 string   `json:"image_id,omitempty" datastore:"image_id"`
+	VendorVerified          bool     `json:"vendor_verified" datastore:"vendor_verified"`
+	VerificationStatus      string   `json:"verification_status,omitempty" datastore:"verification_status"`
+	VerificationReason      string   `json:"verification_reason,omitempty" datastore:"verification_reason,noindex"`
+	VerifiedDomain          string   `json:"verified_domain,omitempty" datastore:"verified_domain"`
+	ClaimedVendorID         string   `json:"claimed_vendor_id,omitempty" datastore:"claimed_vendor_id"`
+	ClaimedVendorName       string   `json:"claimed_vendor_name,omitempty" datastore:"claimed_vendor_name"`
+	VendorSpoofWarning      string   `json:"vendor_spoof_warning,omitempty" datastore:"vendor_spoof_warning,noindex"`
+	RawClientName           string   `json:"raw_client_name,omitempty" datastore:"raw_client_name"`
+	RawRedirectURI          string   `json:"raw_redirect_uri,omitempty" datastore:"raw_redirect_uri"`
+	RawClientURI            string   `json:"raw_client_uri,omitempty" datastore:"raw_client_uri"`
+	RawLogoURI              string   `json:"raw_logo_uri,omitempty" datastore:"raw_logo_uri"`
+	UserAgent               string   `json:"user_agent,omitempty" datastore:"user_agent,noindex"`
+	Origin                  string   `json:"origin,omitempty" datastore:"origin"`
+	Issuer                  string   `json:"issuer,omitempty" datastore:"issuer"`
+	RemoteAddr              string   `json:"remote_addr,omitempty" datastore:"remote_addr"`
+	MCPClientName           string   `json:"mcp_client_name,omitempty" datastore:"mcp_client_name"`
+	MCPClientVersion        string   `json:"mcp_client_version,omitempty" datastore:"mcp_client_version"`
+	MCPUserAgent            string   `json:"mcp_user_agent,omitempty" datastore:"mcp_user_agent,noindex"`
 }
 
 type OAuthClientWrapper struct {
@@ -3158,19 +3245,75 @@ type OAuthClientWrapper struct {
 	Source      OAuthClient `json:"_source"`
 }
 
+type OAuthToolPermission struct {
+	Name        string `json:"name" datastore:"name"`
+	Title       string `json:"title,omitempty" datastore:"title"`
+	Description string `json:"description,omitempty" datastore:"description,noindex"`
+	AppID       string `json:"app_id,omitempty" datastore:"app_id"`
+	AppName     string `json:"app_name,omitempty" datastore:"app_name"`
+	ReadOnly    bool   `json:"read_only" datastore:"read_only"`
+	Destructive bool   `json:"destructive" datastore:"destructive"`
+}
+
+type OAuthAppPermission struct {
+	ID          string                `json:"id" datastore:"id"`
+	Name        string                `json:"name" datastore:"name"`
+	Image       string                `json:"image,omitempty" datastore:"image,noindex"`
+	Description string                `json:"description,omitempty" datastore:"description,noindex"`
+	Tools       []OAuthToolPermission `json:"tools,omitempty" datastore:"tools,noindex"`
+}
+
 type OAuthToken struct {
-	ID           string    `json:"id" datastore:"id"`
-	AccessToken  string    `json:"access_token" datastore:"access_token"`
-	RefreshToken string    `json:"refresh_token,omitempty" datastore:"refresh_token"`
-	TokenType    string    `json:"token_type" datastore:"token_type"`
-	Scope        string    `json:"scope" datastore:"scope"`
-	AllowedApps  []string  `json:"allowed_apps,omitempty" datastore:"allowed_apps,omitempty"`
-	ExpiresIn    int64     `json:"expires_in" datastore:"expires_in"`
-	ExpiresAt    time.Time `json:"expires_at" datastore:"expires_at"`
-	ClientID     string    `json:"client_id" datastore:"client_id"`
-	OrgId        string    `json:"org_id" datastore:"org_id"`
-	UserId       string    `json:"user_id" datastore:"user_id"`
-	CreatedAt    int64     `json:"created_at" datastore:"created_at"`
+	ID                 string               `json:"id" datastore:"id"`
+	RotationKey        string               `json:"rotation_key,omitempty" datastore:"rotation_key,omitempty"`
+	AccessToken        string               `json:"access_token" datastore:"access_token"`
+	RefreshToken       string               `json:"refresh_token,omitempty" datastore:"refresh_token"`
+	TokenType          string               `json:"token_type" datastore:"token_type"`
+	Scope              string               `json:"scope" datastore:"scope"`
+	AllowedApps        []string             `json:"allowed_apps,omitempty" datastore:"allowed_apps,omitempty"`
+	AllowedTools       []string             `json:"allowed_tools,omitempty" datastore:"allowed_tools,omitempty"`
+	AppPermissions     []OAuthAppPermission `json:"app_permissions,omitempty" datastore:"app_permissions,noindex"`
+	ExpiresIn          int64                `json:"expires_in" datastore:"expires_in"`
+	ExpiresAt          time.Time `json:"expires_at" datastore:"expires_at"`
+	ClientID           string    `json:"client_id" datastore:"client_id"`
+	OrgId              string    `json:"org_id" datastore:"org_id"`
+	UserId             string    `json:"user_id" datastore:"user_id"`
+	CreatedAt          int64     `json:"created_at" datastore:"created_at"`
+	RedirectURI        string    `json:"redirect_uri,omitempty" datastore:"redirect_uri"`
+	VendorID           string    `json:"vendor_id,omitempty" datastore:"vendor_id"`
+	VendorName         string    `json:"vendor_name,omitempty" datastore:"vendor_name"`
+	ImageID            string    `json:"image_id,omitempty" datastore:"image_id"`
+	VendorVerified     bool      `json:"vendor_verified" datastore:"vendor_verified"`
+	VerificationStatus string    `json:"verification_status,omitempty" datastore:"verification_status"`
+	VerificationReason string    `json:"verification_reason,omitempty" datastore:"verification_reason,noindex"`
+	VerifiedDomain     string    `json:"verified_domain,omitempty" datastore:"verified_domain"`
+	ClaimedVendorID    string    `json:"claimed_vendor_id,omitempty" datastore:"claimed_vendor_id"`
+	ClaimedVendorName  string    `json:"claimed_vendor_name,omitempty" datastore:"claimed_vendor_name"`
+	VendorSpoofWarning string    `json:"vendor_spoof_warning,omitempty" datastore:"vendor_spoof_warning,noindex"`
+	RawClientName      string    `json:"raw_client_name,omitempty" datastore:"raw_client_name"`
+	RawRedirectURI     string    `json:"raw_redirect_uri,omitempty" datastore:"raw_redirect_uri"`
+	RawClientURI       string    `json:"raw_client_uri,omitempty" datastore:"raw_client_uri"`
+	RawLogoURI         string    `json:"raw_logo_uri,omitempty" datastore:"raw_logo_uri"`
+	SoftwareID         string    `json:"software_id,omitempty" datastore:"software_id"`
+	SoftwareVersion    string    `json:"software_version,omitempty" datastore:"software_version"`
+	UserAgent          string    `json:"user_agent,omitempty" datastore:"user_agent,noindex"`
+	TokenUserAgent     string    `json:"token_user_agent,omitempty" datastore:"token_user_agent,noindex"`
+	Origin             string    `json:"origin,omitempty" datastore:"origin"`
+	RemoteAddr         string    `json:"remote_addr,omitempty" datastore:"remote_addr"`
+	TokenRemoteAddr    string    `json:"token_remote_addr,omitempty" datastore:"token_remote_addr"`
+	MCPClientName      string    `json:"mcp_client_name,omitempty" datastore:"mcp_client_name"`
+	MCPClientVersion   string    `json:"mcp_client_version,omitempty" datastore:"mcp_client_version"`
+	MCPUserAgent       string    `json:"mcp_user_agent,omitempty" datastore:"mcp_user_agent,noindex"`
+}
+
+// Rotation records use a non-rolling index: create-only must remain unique across rollovers.
+type oauthTokenRotation struct {
+	Token               OAuthToken `json:"token" datastore:"token,noindex"`
+	PreviousAccessToken string     `json:"previous_access_token" datastore:"previous_access_token,noindex"`
+	PreviousExpiresAt   time.Time  `json:"previous_expires_at" datastore:"previous_expires_at"`
+	RequestScope        string     `json:"request_scope" datastore:"request_scope,noindex"`
+	CompletedAt         int64      `json:"completed_at" datastore:"completed_at"`
+	Revoked             bool       `json:"revoked" datastore:"revoked"`
 }
 
 type OAuthTokenWrapper struct {
@@ -3191,13 +3334,21 @@ type OAuthAuthCode struct {
 	RedirectURI         string    `json:"redirect_uri" datastore:"redirect_uri"`
 	CodeChallenge       string    `json:"code_challenge" datastore:"code_challenge"`
 	CodeChallengeMethod string    `json:"code_challenge_method" datastore:"code_challenge_method"`
-	Scope               string    `json:"scope" datastore:"scope"`
-	AllowedApps         []string  `json:"allowed_apps,omitempty" datastore:"allowed_apps,omitempty"`
-	OrgId               string    `json:"org_id" datastore:"org_id"`
+	Scope               string               `json:"scope" datastore:"scope"`
+	AllowedApps         []string             `json:"allowed_apps,omitempty" datastore:"allowed_apps,omitempty"`
+	AllowedTools        []string             `json:"allowed_tools,omitempty" datastore:"allowed_tools,omitempty"`
+	AppPermissions      []OAuthAppPermission `json:"app_permissions,omitempty" datastore:"app_permissions,noindex"`
+	OrgId               string               `json:"org_id" datastore:"org_id"`
 	UserId              string    `json:"user_id" datastore:"user_id"`
 	ExpiresAt           time.Time `json:"expires_at" datastore:"expires_at"`
 	Used                bool      `json:"used" datastore:"used"`
 	CreatedAt           int64     `json:"created_at" datastore:"created_at"`
+	RawClientName       string    `json:"raw_client_name,omitempty" datastore:"raw_client_name"`
+	RawClientURI        string    `json:"raw_client_uri,omitempty" datastore:"raw_client_uri"`
+	RawLogoURI          string    `json:"raw_logo_uri,omitempty" datastore:"raw_logo_uri"`
+	UserAgent           string    `json:"user_agent,omitempty" datastore:"user_agent,noindex"`
+	Origin              string    `json:"origin,omitempty" datastore:"origin"`
+	RemoteAddr          string    `json:"remote_addr,omitempty" datastore:"remote_addr"`
 }
 
 type OAuthAuthCodeWrapper struct {
@@ -3228,23 +3379,43 @@ type OAuthUserInfo struct {
 
 // OAuthConsentInfoResponse is returned by GET /api/v1/oauth2/authorize to render the consent UI.
 type OAuthConsentInfoResponse struct {
-	ClientID      string           `json:"client_id"`
-	ClientName    string           `json:"client_name"`
-	Scopes        []OAuthScopeInfo `json:"scopes"`
-	User          OAuthUserInfo    `json:"user"`
-	AvailableOrgs []OrgMini        `json:"available_orgs"`
-	SelectedOrgId string           `json:"selected_org_id"`
-	RedirectURI   string           `json:"redirect_uri"`
-	State         string           `json:"state"`
+	ClientID           string               `json:"client_id"`
+	ClientName         string               `json:"client_name"`
+	ClientURI          string               `json:"client_uri,omitempty"`
+	LogoURI            string               `json:"logo_uri,omitempty"`
+	Issuer             string               `json:"issuer,omitempty"`
+	Scopes             []OAuthScopeInfo     `json:"scopes"`
+	AppPermissions     []OAuthAppPermission `json:"app_permissions,omitempty"`
+	User               OAuthUserInfo        `json:"user"`
+	AvailableOrgs      []OrgMini            `json:"available_orgs"`
+	SelectedOrgId      string               `json:"selected_org_id"`
+	RedirectURI        string               `json:"redirect_uri"`
+	State              string               `json:"state"`
+	VendorID           string               `json:"vendor_id,omitempty"`
+	VendorName         string               `json:"vendor_name,omitempty"`
+	ImageID            string               `json:"image_id,omitempty"`
+	VendorVerified     bool                 `json:"vendor_verified"`
+	VerificationStatus string               `json:"verification_status,omitempty"`
+	VerificationReason string               `json:"verification_reason,omitempty"`
+	VerifiedDomain     string               `json:"verified_domain,omitempty"`
+	ClaimedVendorID    string               `json:"claimed_vendor_id,omitempty"`
+	ClaimedVendorName  string               `json:"claimed_vendor_name,omitempty"`
+	VendorSpoofWarning string               `json:"vendor_spoof_warning,omitempty"`
+	RawSource          *OAuthRawSource      `json:"raw_source,omitempty"`
 }
 
 // OAuthAuthorizeRequest represents the decision sent by the consent UI or client to POST /oauth2/authorize.
 type OAuthAuthorizeRequest struct {
 	ClientID            string   `json:"client_id"`
+	ClientName          string   `json:"client_name,omitempty"`
+	ClientURI           string   `json:"client_uri,omitempty"`
+	LogoURI             string   `json:"logo_uri,omitempty"`
+	Issuer              string   `json:"issuer,omitempty"`
 	RedirectURI         string   `json:"redirect_uri"`
 	ResponseType        string   `json:"response_type"`
 	Scope               string   `json:"scope"`
 	AllowedApps         []string `json:"allowed_apps,omitempty"`
+	AllowedTools        []string `json:"allowed_tools,omitempty"`
 	State               string   `json:"state"`
 	CodeChallenge       string   `json:"code_challenge"`
 	CodeChallengeMethod string   `json:"code_challenge_method"`
@@ -3257,6 +3428,7 @@ type OAuthAuthorizeResponse struct {
 	RedirectURL string `json:"redirect_url"`
 	Code        string `json:"code,omitempty"`
 	State       string `json:"state,omitempty"`
+	Issuer      string `json:"issuer,omitempty"`
 }
 
 // OAuthTokenRequest represents incoming parameters to POST /oauth2/token
@@ -3278,6 +3450,20 @@ type OAuthTokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token,omitempty"`
 	Scope        string `json:"scope,omitempty"`
+	Email        string `json:"email,omitempty"`
+	Username     string `json:"username,omitempty"`
+}
+
+// OAuthUserInfoResponse represents the OpenID Connect Core 1.0 Section 5.3 UserInfo response.
+type OAuthUserInfoResponse struct {
+	Sub               string `json:"sub"`
+	Email             string `json:"email,omitempty"`
+	EmailVerified     bool   `json:"email_verified,omitempty"`
+	Name              string `json:"name,omitempty"`
+	PreferredUsername string `json:"preferred_username,omitempty"`
+	Username          string `json:"username,omitempty"`
+	OrgId             string `json:"org_id,omitempty"`
+	OrgName           string `json:"org_name,omitempty"`
 }
 
 // OAuthRevokeRequest represents the RFC 7009 token revocation request
@@ -3290,17 +3476,33 @@ type OAuthRevokeRequest struct {
 
 // OAuthTokenView represents a safe view of an active OAuth token for the frontend UI
 type OAuthTokenView struct {
-	ID          string    `json:"id"`
-	ClientID    string    `json:"client_id"`
-	ClientName  string    `json:"client_name,omitempty"`
-	TokenType   string    `json:"token_type"`
-	Scope       string    `json:"scope"`
-	AllowedApps []string  `json:"allowed_apps,omitempty"`
-	OrgId       string    `json:"org_id"`
-	UserId      string    `json:"user_id"`
-	CreatedAt   int64     `json:"created_at"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	TokenMasked string    `json:"token_masked"`
+	ID                 string          `json:"id"`
+	ClientID           string          `json:"client_id"`
+	ClientName         string          `json:"client_name,omitempty"`
+	ClientURI          string          `json:"client_uri,omitempty"`
+	LogoURI            string          `json:"logo_uri,omitempty"`
+	TokenType          string               `json:"token_type"`
+	Scope              string               `json:"scope"`
+	AllowedApps        []string             `json:"allowed_apps,omitempty"`
+	AllowedTools       []string             `json:"allowed_tools,omitempty"`
+	AppPermissions     []OAuthAppPermission `json:"app_permissions,omitempty"`
+	OrgId              string               `json:"org_id"`
+	UserId             string          `json:"user_id"`
+	CreatedAt          int64           `json:"created_at"`
+	ExpiresAt          time.Time       `json:"expires_at"`
+	TokenMasked        string          `json:"token_masked"`
+	RedirectURI        string          `json:"redirect_uri,omitempty"`
+	VendorID           string          `json:"vendor_id,omitempty"`
+	VendorName         string          `json:"vendor_name,omitempty"`
+	ImageID            string          `json:"image_id,omitempty"`
+	VendorVerified     bool            `json:"vendor_verified"`
+	VerificationStatus string          `json:"verification_status,omitempty"`
+	VerificationReason string          `json:"verification_reason,omitempty"`
+	VerifiedDomain     string          `json:"verified_domain,omitempty"`
+	ClaimedVendorID    string          `json:"claimed_vendor_id,omitempty"`
+	ClaimedVendorName  string          `json:"claimed_vendor_name,omitempty"`
+	VendorSpoofWarning string          `json:"vendor_spoof_warning,omitempty"`
+	RawSource          *OAuthRawSource `json:"raw_source,omitempty"`
 }
 
 
@@ -4213,6 +4415,7 @@ type SettingsReturn struct {
 	Username string `json:"username"`
 	Verified bool   `json:"verified"`
 	Apikey   string `json:"apikey"`
+	RolloverApikey string `json:"rollover_apikey,omitempty"`
 	Image    string `json:"image"`
 
 	Devices []Device `json:"devices"`
@@ -4944,6 +5147,8 @@ type WorkflowSearch struct {
 
 	IgnoreOrg  bool `json:"ignore_org"`
 	SuborgRuns bool `json:"suborg_runs" default:"false"`
+
+	Light bool `json:"light"`
 }
 
 type WorkflowSearchResult struct {
@@ -5335,7 +5540,7 @@ type NGramItem struct {
 
 type AIConfig struct {
 	Generated bool   `json:"generated" datastore:"generated"`
-	Prompt    string `json:"prompt" datastore:"prompt"`
+	Prompt    string `json:"prompt" datastore:"prompt,noindex"`
 	Model     string `json:"model" datastore:"model"`
 	Status    string `json:"status" datastore:"status"`
 }
@@ -5534,9 +5739,11 @@ type MCPRequestInput struct {
 }
 
 type MCPRequestParams struct {
-	ToolName string          `json:"tool_name"`
-	Input    MCPRequestInput `json:"input"`
-	Context  struct {
+	ToolName  string                 `json:"tool_name"`
+	Name      string                 `json:"name,omitempty"`
+	Arguments map[string]interface{} `json:"arguments,omitempty"`
+	Input     MCPRequestInput        `json:"input"`
+	Context   struct {
 		SessionID string `json:"session_id"`
 	} `json:"context"`
 	ToolID string `json:"tool_id"`
@@ -5580,59 +5787,79 @@ type MCPRequestParams struct {
 // Standard used for MCP
 type MCPRequest struct {
 	Jsonrpc string           `json:"jsonrpc"`
-	ID      int              `json:"id"`
+	ID      interface{}      `json:"id"`
 	Method  string           `json:"method"`
 	Params  MCPRequestParams `json:"params"`
 }
 
 type MCPResponse struct {
 	Jsonrpc string                 `json:"jsonrpc"`
-	ID      int                    `json:"id"`
+	ID      interface{}            `json:"id"`
 	Result  map[string]interface{} `json:"result,omitempty"`
 }
 
 type MCPInitResponse struct {
 	Jsonrpc string        `json:"jsonrpc"`
-	ID      int           `json:"id"`
+	ID      interface{}   `json:"id"`
 	Result  MCPToolResult `json:"result,omitempty"`
 }
 
 type MCPCapabilitiesTools struct {
-	List bool `json:"list"`
-	Call bool `json:"call"`
+	ListChanged bool `json:"listChanged,omitempty"`
 }
 
 type MCPCapabilities struct {
 	Tools MCPCapabilitiesTools `json:"tools"`
 }
 
+type MCPIcon struct {
+	Src      string   `json:"src"`
+	MimeType string   `json:"mimeType,omitempty"`
+	Sizes    []string `json:"sizes,omitempty"`
+	Theme    string   `json:"theme,omitempty"`
+}
+
 type MCPServerInfo struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
+	Name    string    `json:"name"`
+	Version string    `json:"version"`
+	Icons   []MCPIcon `json:"icons,omitempty"`
 }
 
 type MCPToolResult struct {
-	ProtocolVersion string          `json:"protocolVersion"`
-	Capabilities    MCPCapabilities `json:"capabilities"`
-	ServerInfo      MCPServerInfo   `json:"serverInfo"`
+	ProtocolVersion string          `json:"protocolVersion,omitempty"`
+	Capabilities    MCPCapabilities `json:"capabilities,omitempty"`
+	ServerInfo      MCPServerInfo   `json:"serverInfo,omitempty"`
 	Tools           []MCPTool       `json:"tools"`
 }
 
+type MCPToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
 type MCPTool struct {
-	Name        string             `json:"name"`
-	Description string             `json:"description"`
-	InputSchema MCPToolInputSchema `json:"inputSchema"`
+	Name        string              `json:"name"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description"`
+	InputSchema MCPToolInputSchema  `json:"inputSchema"`
+	Annotations *MCPToolAnnotations `json:"annotations,omitempty"`
 }
 
 type MCPProperty struct {
-	Type        string `json:"type"`
-	Description string `json:"description,omitempty"`
+	Type        string   `json:"type"`
+	Description string   `json:"description,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Default     string   `json:"default,omitempty"`
 }
 
 type MCPToolInputSchema struct {
-	Type       string                 `json:"type"`
-	Properties map[string]MCPProperty `json:"properties"`
-	Required   []string               `json:"required"`
+	Type                 string                 `json:"type"`
+	Properties           map[string]MCPProperty `json:"properties"`
+	Required             []string               `json:"required,omitempty"`
+	AdditionalProperties *bool                  `json:"additionalProperties,omitempty"`
 }
 
 type OpensearchPrefixFixResult struct {
@@ -6054,12 +6281,18 @@ type VulnerabilityQuery struct {
 }
 
 type AiCallInfo struct {
-	Caller string
-	OrgID  string
+	Caller      string
+	OrgID       string
+	ExecutionId string
 
 	AuthenticationId string // To choose the Authentication ID to use
 
 	Resp http.ResponseWriter // Used to respond automatically if it exists
+
+	Url             string `json:"url,omitempty"`
+	Model           string `json:"model,omitempty"`
+	ApiKey          string `json:"api_key,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type DisplaySize struct {
@@ -6115,6 +6348,12 @@ type AppActionResponse struct {
 	AppDescription string          `json:"app_description"`
 	AppID          string          `json:"app_id"`
 	Actions        []ActionSummary `json:"actions"`
+
+	// Set by the app lookup so the agent knows what the user still has to do
+	Activated              bool   `json:"activated,omitempty"`
+	AuthenticationRequired bool   `json:"authentication_required,omitempty"`
+	Authenticated          bool   `json:"authenticated,omitempty"`
+	SetupUrl               string `json:"setup_url,omitempty"`
 }
 
 // WorkflowOperation represents a single modification operation
@@ -6147,6 +6386,8 @@ type WorkflowSetOpsResponse struct {
 	CacheExpiresIn    int               `json:"cache_expires_in"`     // seconds
 	Error             string            `json:"error,omitempty"`
 	FailedAtOp        int               `json:"failed_at_op,omitempty"`
+
+	Validation map[string]interface{} `json:"validation,omitempty"`
 }
 
 type rawField struct {
@@ -6229,6 +6470,14 @@ type Point struct {
 	Y float64 `json:"y"`
 }
 
+type TokenResult struct {
+	Token          string `json:"token"`
+	Success        bool   `json:"success"`
+	MessageID      string `json:"message_id,omitempty"`
+	Error          string `json:"error,omitempty"`
+	IsUnregistered bool   `json:"is_unregistered,omitempty"`
+}
+
 // NotificationRequest defines the incoming JSON structure.
 type NotificationRequest struct {
 	Type        string `json:"type"` // "critical", "agent_request", or "general"
@@ -6236,6 +6485,11 @@ type NotificationRequest struct {
 	Body        string `json:"body"`
 	Description string `json:"description,omitempty"`
 	Source      string `json:"source,omitempty"`
+	Origin      string `json:"origin,omitempty"`
+	// User & Org Routing
+	UserID         string `json:"user_id,omitempty"`
+	OrgID          string `json:"org_id,omitempty"`
+	NotificationID string `json:"notification_id,omitempty"`
 	// Device Routing
 	TargetTokens []string `json:"target_tokens"`
 	TargetToken  string   `json:"target_token,omitempty"`

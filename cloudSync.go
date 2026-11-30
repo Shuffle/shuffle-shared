@@ -11,6 +11,7 @@ import (
 	"log"
 	"math/rand"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -878,6 +879,18 @@ func handleAlgoliaWorkflowUpdate(ctx context.Context, workflow Workflow) (string
 	return workflow.ID, nil
 }
 
+func executionQuotaBypassed(orgID string) bool {
+	if project.Environment != "cloud" || orgID == "" {
+		return false
+	}
+	for _, configuredID := range strings.Split(os.Getenv("SHUFFLE_QUOTA_BYPASS_ORGS"), ",") {
+		if strings.TrimSpace(configuredID) == orgID {
+			return true
+		}
+	}
+	return false
+}
+
 // Returns an error if the users' org is over quota
 func ValidateExecutionUsage(ctx context.Context, orgId string) (*Org, error) {
 	if len(orgId) == 0 {
@@ -895,7 +908,8 @@ func ValidateExecutionUsage(ctx context.Context, orgId string) (*Org, error) {
 		return org, nil
 	}
 
-	if org.Billing.AppRunsHardLimit > 0 && orgStats.MonthlyAppExecutions > org.Billing.AppRunsHardLimit {
+	quotaBypassed := executionQuotaBypassed(org.Id)
+	if !quotaBypassed && org.Billing.AppRunsHardLimit > 0 && orgStats.MonthlyAppExecutions > org.Billing.AppRunsHardLimit {
 		//log.Printf("[WARNING] Hard limit reached for org %s (%s) during exec start", org.Name, org.Id)
 		return org, errors.New(fmt.Sprintf("Org %s (%s) has exceeded the app runs hard limit (%d/%d). Your Parent organization can control this.", org.Name, org.Id, orgStats.MonthlyAppExecutions, org.Billing.AppRunsHardLimit))
 	}
@@ -918,20 +932,25 @@ func ValidateExecutionUsage(ctx context.Context, orgId string) (*Org, error) {
 		}
 	}
 
-	statsLenBefore := len(validationOrgStats.DailyStatistics)
+	now := time.Now()
+	currentMonth := int(now.Month())
+	if currentMonth != validationOrgStats.LastMonthlyResetMonth {
 		validationOrgStats = handleDailyCacheUpdate(validationOrgStats)
-	if len(validationOrgStats.DailyStatistics) != statsLenBefore {
-		err = SetOrgStatistics(ctx, *validationOrgStats, validationOrg.Id)
-		if err != nil {
-			log.Printf("[ERROR] Failed setting org statistics after daily rollover for %s (%s): %s ", validationOrg.Name, validationOrg.Id, err)
+		validationOrgStats.LastMonthlyResetMonth = currentMonth
+		if err = SetOrgStatistics(ctx, *validationOrgStats, validationOrgStats.OrgId); err != nil {
+			log.Printf("[ERROR] Failed setting org statistics in validate execution usage for org %s (%s): %s", validationOrg.Name, validationOrg.Id, err)
 		}
+	}
+
+	// Bypass quota rejection only, after the existing statistics maintenance.
+	if quotaBypassed {
+		return validationOrg, nil
 	}
 
 	totalAppExecutions := validationOrgStats.MonthlyAppExecutions + validationOrgStats.MonthlyChildAppExecutions
 	if validationOrg.SyncFeatures.AnnualAppRunsGrouping.Active == false && validationOrg.Billing.InternalAppRunsHardLimit > 0 && totalAppExecutions > validationOrg.Billing.InternalAppRunsHardLimit {
 		return validationOrg, errors.New(fmt.Sprintf("Org %s (%s) has exceeded app runs hard limit (%d/%d)", validationOrg.Name, validationOrg.Id, totalAppExecutions, validationOrg.Billing.InternalAppRunsHardLimit))
-			}
-
+	}
 	if validationOrg.SyncFeatures.AnnualAppRunsGrouping.Active == true && validationOrg.LeadInfo.Customer {
 		planStartDate := int64(0)
 		if planStartDate > 0 {
@@ -2144,10 +2163,10 @@ func ActivateWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 			}
 		}
 
-		go RedirectUserRequest(resp, request)
-		return
-
-		// Just to ensure org propagation across regions occurs in time
+		// Just to ensure org propagation across regions occurs in time.
+		// The background copy must not touch resp: it's released once this handler returns,
+		// and writing to it then crashed the whole backend.
+		go RedirectUserRequest(httptest.NewRecorder(), request.Clone(context.Background()))
 	}
 
 	resp.WriteHeader(200)
@@ -2600,26 +2619,47 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 	}
 
 	var singleResult SingleResult
-	if jsonErr := json.Unmarshal(respBody, &singleResult); jsonErr == nil && len(singleResult.Result) > 0 {
-		status := "SUCCESS"
-		if !singleResult.Success {
-			status = "FAILURE"
-		}
-
-		if status == "SUCCESS" {
-			var innerResult map[string]interface{}
-			if innerErr := json.Unmarshal([]byte(singleResult.Result), &innerResult); innerErr == nil {
-				if innerSuccess, ok := innerResult["success"].(bool); ok && !innerSuccess {
-					status = "FAILURE"
-				}
+	if jsonErr := json.Unmarshal(respBody, &singleResult); jsonErr == nil {
+		if strings.Contains(singleResult.Result, "Result too large to handle") {
+			subExec := WorkflowExecution{
+				ExecutionId:  singleResult.ExecutionId,
+				ExecutionOrg: execution.ExecutionOrg,
+			}
+			dummyRes := ActionResult{
+				Result: singleResult.Result,
+				Action: Action{ID: singleResult.Id},
+			}
+			if fullVal, fileErr := getExecutionFileValue(context.Background(), subExec, dummyRes); fileErr == nil && len(fullVal) > 0 {
+				singleResult.Result = fullVal
 			}
 		}
 
-		//if debug { 
-		//	log.Printf("[DEBUG][%s] DirectAppCall: result length %d, status %s", execution.ExecutionId, len(singleResult.Result), status)
-		//}
+		if len(singleResult.Result) > 0 {
+			status := "SUCCESS"
+			if !singleResult.Success {
+				status = "FAILURE"
+			}
 
-		return []byte(singleResult.Result), debugUrl, resolvedAppName, []string{}, action.Name, nil
+			if status == "SUCCESS" {
+				var innerResult map[string]interface{}
+				if innerErr := json.Unmarshal([]byte(singleResult.Result), &innerResult); innerErr == nil {
+					if innerSuccess, ok := innerResult["success"].(bool); ok && !innerSuccess {
+						status = "FAILURE"
+					}
+				}
+			}
+
+			//if debug { 
+			//	log.Printf("[DEBUG][%s] DirectAppCall: result length %d, status %s", execution.ExecutionId, len(singleResult.Result), status)
+			//}
+
+			return withAppActionResource(resolvedAppId, action.Name, []byte(singleResult.Result)), debugUrl, resolvedAppName, []string{}, action.Name, nil
+		}
+
+		if len(singleResult.Errors) > 0 {
+			errMsg := strings.Join(singleResult.Errors, "\n")
+			return []byte(errMsg), debugUrl, resolvedAppName, []string{}, action.Name, errors.New(errMsg)
+		}
 	}
 
 	// Fallback: return raw body when the response isn't a well-formed SingleResult
@@ -2636,7 +2676,11 @@ func RunAgentDecisionSingulActionHandler(execution WorkflowExecution, decision A
 	if os.Getenv("AGENT_TEST_MODE") == "true" {
 		log.Printf("[DEBUG][%s] AGENT_TEST_MODE enabled - using mock tool execution", execution.ExecutionId)
 		body, debugUrl, appName, err := RunAgentDecisionMockHandler(execution, decision)
-		return body, debugUrl, appName, []string{}, "", err
+		return body, debugUrl, appName, []string{}, strings.ToLower(strings.ReplaceAll(strings.TrimSpace(decision.Action), " ", "_")), err
+	}
+
+	if builderRequest, ok := getWorkflowBuilderRequest(execution, decision); ok {
+		return runWorkflowBuilderDecisionInProcess(execution, decision, builderRequest)
 	}
 
 	skipSingul := executionMode == "direct" || os.Getenv("AGENT_SKIP_SINGUL") != "false"
@@ -2990,6 +3034,14 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 		}
 	}
 
+	// Steps the agent planned before the user aborted the run must not run anymore
+	latestExec, fetchErr := GetWorkflowExecution(ctx, execution.ExecutionId)
+	runAborted := fetchErr == nil && latestExec != nil && latestExec.Status == "ABORTED"
+	if runAborted {
+		log.Printf("[INFO][%s] Agent run was aborted. Skipping decision %s (%s).", execution.ExecutionId, decision.RunDetails.Id, decision.Action)
+		return
+	}
+
 	// Set it to this at the start
 	if decision.RunDetails.StartedAt <= 0 {
 		decision.RunDetails.StartedAt = time.Now().UnixMilli()
@@ -3014,9 +3066,12 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			}
 		} else {
 			// Singul handler
-			if debug { 
+			if debug {
 				log.Printf("[DEBUG][%s] Running agent decision %s with action '%s' and tool '%s'", execution.ExecutionId, decision.RunDetails.Id, decision.Action, decision.Tool)
 			}
+
+			// Checked before running, as the handler may rename decision.Tool
+			_, ranInProcess := getWorkflowBuilderRequest(execution, decision)
 			rawResponse, debugUrl, appname, categoryLabels, actionName, runError := RunAgentDecisionSingulActionHandler(execution, decision, agentOutput.ExecutionMode)
 
 			if len(appname) > 0 {
@@ -3039,8 +3094,14 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 				}
 			} 
 
+			// In-process actions already ran; nothing comes back later to finish them
+			if parsedDelay > 0 && ranInProcess {
+				log.Printf("[DEBUG][%s] AI Agent: ignored delay %ds on in-process action '%s', it ran immediately", execution.ExecutionId, parsedDelay, decision.Action)
+				parsedDelay = 0
+			}
+
 			// Handles the case where the action is delayed on purpose (scheduled)
-			if parsedDelay > 0 { 
+			if parsedDelay > 0 {
 				decision.RunDetails.Status = "WAITING"
 
 			} else if runError != nil {
@@ -3935,7 +3996,7 @@ func HandleSensorDatastoreUpdate(orborusDetails OrborusStats) {
 
 	// Loading in historical info 
 	// Putting it here so we don't re-upload without a reason
-	if len(sensorDetails.CodeScanner) == 0 || len(sensorDetails.CodeScanner) == 0 {
+	if len(sensorDetails.CodeScanner) == 0 {
 
 
 		datastoreId := fmt.Sprintf("%s_%s_%s", orborusDetails.OrgId, parsedHostname, datastoreSensorIndex)
