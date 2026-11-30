@@ -3952,7 +3952,7 @@ func HandlePut(swagger *openapi3.Swagger, api WorkflowApp, extraParameters []Wor
 }
 
 func GetAppRequirements() string {
-	return "requests==2.32.3\nurllib3==2.3.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.41"
+	return "requests==2.32.3\nurllib3==2.3.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.41"
 }
 
 // Removes JSON values from the input
@@ -4887,6 +4887,92 @@ func handleDatastoreAutomationRequest(ctx context.Context, marshalledBody []byte
 
 func PushTarStreamToRegistry(r io.Reader, refStr string) error {
 	return nil
+}
+
+// Local development: SHUFFLE_APP_SPECS=/path/a.json,/path/b.json makes this backend use those specs
+// for their app IDs (the spec's "id") instead of the stored ones. Nothing is saved.
+// ponytail: re-read and regenerated on every call, cache by file mtime if it ever shows up in a profile
+func getLocalAppSpec(appId string) (string, bool) {
+	for _, path := range strings.Split(os.Getenv("SHUFFLE_APP_SPECS"), ",") {
+		path = strings.TrimSpace(path)
+		if len(path) == 0 {
+			continue
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			log.Printf("[WARNING] Failed reading local app spec %s: %s", path, err)
+			continue
+		}
+
+		spec := struct {
+			ID string `json:"id"`
+		}{}
+		if json.Unmarshal(data, &spec) == nil && spec.ID == appId {
+			return string(data), true
+		}
+	}
+
+	return "", false
+}
+
+func getLocalAppSpecActions(appId string) ([]WorkflowAppAction, bool) {
+	body, ok := getLocalAppSpec(appId)
+	if !ok {
+		return nil, false
+	}
+
+	swagger, err := openapi3.NewSwaggerLoader().LoadSwaggerFromData([]byte(body))
+	if err != nil {
+		log.Printf("[WARNING] Failed parsing local app spec for %s: %s", appId, err)
+		return nil, false
+	}
+
+	_, app, _, err := GenerateYaml(swagger, appId)
+	if err != nil || len(app.Actions) == 0 {
+		log.Printf("[WARNING] Failed generating actions from local app spec for %s: %v", appId, err)
+		return nil, false
+	}
+
+	return app.Actions, true
+}
+
+// Read-only version of LoadAppConfigFromMain: nothing is saved or built in this region
+func getPublicAppFromMain(ctx context.Context, appId string) (WorkflowApp, error) {
+	cacheKey := fmt.Sprintf("main_region_app_%s", appId)
+	if cache, err := GetCache(ctx, cacheKey); err == nil {
+		app := WorkflowApp{}
+		if cacheData, ok := cache.([]byte); ok && json.Unmarshal(cacheData, &app) == nil && len(app.Actions) > 0 {
+			return app, nil
+		}
+
+		return app, errors.New("app not found in main region (cached)")
+	}
+
+	app := WorkflowApp{}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("https://shuffler.io/api/v1/apps/%s/config", url.PathEscape(appId)))
+	if err == nil {
+		defer resp.Body.Close()
+		parsed := AppParser{}
+		body, _ := ioutil.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || json.Unmarshal(body, &parsed) != nil || !parsed.Success || json.Unmarshal(parsed.App, &app) != nil {
+			err = fmt.Errorf("bad app config from main region (status %d)", resp.StatusCode)
+		}
+	}
+
+	// Only public apps, and remember misses briefly so a missing app doesn't hit main every time
+	if err != nil || len(app.Actions) == 0 || !app.Public {
+		log.Printf("[WARNING] Failed loading public app %s from main region: %v", appId, err)
+		SetCache(ctx, cacheKey, []byte("{}"), 10)
+		return WorkflowApp{}, errors.New("app not found in main region")
+	}
+
+	if data, err := json.Marshal(app); err == nil {
+		SetCache(ctx, cacheKey, data, 60)
+	}
+
+	return app, nil
 }
 
 // Primarily used for cross-region app propagation of public apps on first run
