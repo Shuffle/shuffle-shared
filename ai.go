@@ -10,6 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"io/ioutil"
 	"log"
@@ -53,6 +58,8 @@ var skipAgentWait = os.Getenv("SHUFFLE_SKIP_AGENT_WAIT")
 var agentRunLocation = os.Getenv("SHUFFLE_AGENT_RUN_LOCATION")
 var assistantModel = model
 
+var aiTransport *http.Transport
+
 var decisionParameterName = "shuffle_agent_decision_id"
 var aiMaxTokens = 16000 // Controllable with AI_MAX_TOKENS env
 var aiReasoningEffort = ""
@@ -92,6 +99,8 @@ type AgentOutput struct {
 	LLMResponses []openai.ChatCompletionResponse `json:"llm_responses,omitempty" datastore:"llm_responses"`
 }
 
+var bodyTemplateSlot = regexp.MustCompile(`\$\{([^}]+)\}`)
+
 func init() {
 	if tok := os.Getenv("AI_MAX_TOKENS"); tok != "" {
 		if t, err := strconv.Atoi(tok); err == nil {
@@ -99,10 +108,15 @@ func init() {
 		}
 	}
 
-	reasoningEffort := os.Getenv("AI_REASONING_EFFORT")
-	if reasoningEffort == "minimal" || reasoningEffort == "low" || reasoningEffort == "medium" || reasoningEffort == "high" {
+	reasoningEffort := strings.ToLower(strings.TrimSpace(os.Getenv("AI_REASONING_EFFORT")))
+	if reasoningEffort == "low" || reasoningEffort == "medium" || reasoningEffort == "high" {
 		aiReasoningEffort = reasoningEffort
+	} else if reasoningEffort == "minimal" || reasoningEffort == "off" || reasoningEffort == "none" {
+		aiReasoningEffort = "off"
 	}
+
+	aiTransport = http.DefaultTransport.(*http.Transport).Clone()
+	aiTransport.ResponseHeaderTimeout = 90 * time.Second
 
 	// Forcing it to be local for ALL requests going forward
 	agentRunLocation = "local"
@@ -522,7 +536,7 @@ func RunKmsTranslation(ctx context.Context, fullBody []byte, authConfig, paramNa
 }
 
 // Used for recursively fixing HTTP outputs that are bad
-func FindNextApiStep(ctx context.Context, originalFields []Valuereplace, action Action, stepOutput []byte, additionalInfo, inputdata, originalAppname string, attempt ...int) (string, Action, error, string) {
+func FindNextApiStep(ctx context.Context, originalFields []Valuereplace, action Action, stepOutput []byte, additionalInfo, inputdata, originalAppname, orgId string, attempt ...int) (string, Action, error, string) {
 	// 1. Find the result field in json
 	// 2. Check the status code if it's a good one (<300). If it is, make the output correct based on it and add context based on output.
 	// 3. If 400-499, check for error message and self-correct. e.g. if body says something is wrong, try to fix it. If status is 415, try to add content-type header.
@@ -684,7 +698,7 @@ func FindNextApiStep(ctx context.Context, originalFields []Valuereplace, action 
 
 			// Body = previous requests' body
 			intent := ""
-			action, additionalInfo, err := RunSelfCorrectingRequest(ctx, originalFields, action, status, additionalInfo, fullUrl, string(body), useApp, intent, inputdata, curAttempt)
+			action, additionalInfo, err := RunSelfCorrectingRequest(ctx, originalFields, action, status, additionalInfo, fullUrl, string(body), useApp, intent, inputdata, orgId, curAttempt)
 			if err != nil {
 				if !strings.Contains(err.Error(), "missing_fields") {
 					log.Printf("[ERROR] Error running self-correcting request: %s", err)
@@ -718,7 +732,7 @@ func FindNextApiStep(ctx context.Context, originalFields []Valuereplace, action 
 // 1. The fully filled-in action
 // 2. The additional info from the previous request
 // 3. Any error that may have occurred
-func RunSelfCorrectingRequest(ctx context.Context, originalFields []Valuereplace, action Action, status int, additionalInfo, fullUrl, outputBody, appname, intent, inputdata string, attempt ...int) (Action, string, error) {
+func RunSelfCorrectingRequest(ctx context.Context, originalFields []Valuereplace, action Action, status int, additionalInfo, fullUrl, outputBody, appname, intent, inputdata, orgId string, attempt ...int) (Action, string, error) {
 	// Add all fields with value from here
 	additionalInfo = ""
 	inputBody := "{\n"
@@ -885,11 +899,8 @@ END ERROR HANDLING
    `, action.AppName, intentContext, inputFields)
 
 	inputData := ""
-	if len(attempt) > 1 {
-		currentAttempt := attempt[0]
-		if currentAttempt > 4 {
-			inputData += fmt.Sprintf(`IF we are missing a value from the user, return the format {"success": false, "missing_fields": ["field1", "field2"]} to indicate the missing fields. If the "path" is wrong, rewrite it. For GET requests, REMOVE the body field. Do not use it for authentication fields such as "apikey". Do NOT do this unless it is absolutely necessary, make SURE the fields are missing. Before returning missing fields, ALWAYS ensure and retry the path, body and query fields to ensure they are correct according to the input data.\n\n`)
-		}
+	if len(attempt) > 0 && attempt[0] >= 1 {
+		inputData += fmt.Sprintf(`IF we are missing a value from the user, return the format {"success": false, "missing_fields": ["field1", "field2"]} to indicate the missing fields. If the "path" is wrong, rewrite it. For GET requests, REMOVE the body field. Do not use it for authentication fields such as "apikey". Do NOT do this unless it is absolutely necessary, make SURE the fields are missing. Before returning missing fields, ALWAYS ensure and retry the path, body and query fields to ensure they are correct according to the input data.\n\n`)
 	}
 
 	// We are using a unique Action ID here most of the time, meaning the chat will be continued.
@@ -911,6 +922,10 @@ Input JSON Payload (ensure VALID JSON):
 		log.Printf("\n\n[DEBUG] SYSTEM MESSAGE: %#v\n\nINPUTDATA:\n\n\n%s\n\n\n\n", systemMessage, inputData)
 	}
 
+	if len(systemMessage)+len(inputData) > 100000 {
+		return action, additionalInfo, fmt.Errorf("request payload too large for self-correction (%d chars)", len(systemMessage)+len(inputData))
+	}
+
 	chatCompletion := openai.ChatCompletionRequest{
 		Model: model,
 		Messages: []openai.ChatCompletionMessage{
@@ -929,8 +944,9 @@ Input JSON Payload (ensure VALID JSON):
 	}
 
 	callInfo := AiCallInfo{
-		Caller: "RunSelfCorrectingRequest",
-		//OrgID: orgID,
+		Caller:      "RunSelfCorrectingRequest",
+		OrgID:       orgId,
+		ExecutionId: action.SourceExecution,
 	}
 	contentOutput, err := RunAiQuery(ctx, callInfo, systemMessage, inputData, chatCompletion)
 	if err != nil {
@@ -1702,6 +1718,21 @@ func normalizeRawDecisionFields(fields []rawField) {
 	}
 }
 
+// isFinishCategory checks if the raw decision has category set to "finish".
+func isFinishCategory(rawMap map[string]json.RawMessage) bool {
+	catBytes, hasCat := rawMap["category"]
+	if !hasCat {
+		return false
+	}
+
+	var catStr string
+	if err := json.Unmarshal(catBytes, &catStr); err != nil {
+		return false
+	}
+
+	return strings.EqualFold(strings.TrimSpace(catStr), "finish")
+}
+
 // extractDecisionArray scans the text for the first '[' that successfully decodes into a valid array of decisions.
 func extractDecisionArray(rawText string) ([]AgentDecision, error) {
 	for byteIndex := 0; byteIndex < len(rawText); byteIndex++ {
@@ -1719,15 +1750,14 @@ func extractDecisionArray(rawText string) ([]AgentDecision, error) {
 		}
 
 		for mapIndex, rawMap := range decodedRawDecisions {
-			// If "action" is missing, but "category" is "finish", auto-populate action as "finish"
-			if _, hasAction := rawMap["action"]; !hasAction {
-				if catBytes, hasCat := rawMap["category"]; hasCat {
-					var catStr string
-					if json.Unmarshal(catBytes, &catStr) == nil && strings.ToLower(strings.TrimSpace(catStr)) == "finish" {
-						actionBytes, _ := json.Marshal("finish")
-						decodedRawDecisions[mapIndex]["action"] = actionBytes
-					}
-				}
+			// If "action" is missing, null, or empty, but "category" is "finish", auto-populate action as "finish"
+			actionBytes, hasAction := rawMap["action"]
+			rawAction := strings.Trim(strings.TrimSpace(string(actionBytes)), "\"")
+			isActionMissing := !hasAction || rawAction == "null" || strings.TrimSpace(rawAction) == ""
+
+			if isActionMissing && isFinishCategory(rawMap) {
+				finishBytes, _ := json.Marshal("finish")
+				decodedRawDecisions[mapIndex]["action"] = finishBytes
 			}
 
 			if rawFields, hasFields := rawMap["fields"]; hasFields {
@@ -1793,15 +1823,14 @@ func extractDecisionJSONL(rawText string) ([]AgentDecision, error) {
 			continue
 		}
 
-		// If "action" is missing, but "category" is "finish", auto-populate action as "finish"
-		if _, hasAction := rawMap["action"]; !hasAction {
-			if catBytes, hasCat := rawMap["category"]; hasCat {
-				var catStr string
-				if json.Unmarshal(catBytes, &catStr) == nil && strings.ToLower(strings.TrimSpace(catStr)) == "finish" {
-					actionBytes, _ := json.Marshal("finish")
-					rawMap["action"] = actionBytes
-				}
-			}
+		// If "action" is missing, null, or empty, but "category" is "finish", auto-populate action as "finish"
+		actionBytes, hasAction := rawMap["action"]
+		rawAction := strings.Trim(strings.TrimSpace(string(actionBytes)), "\"")
+		isActionMissing := !hasAction || rawAction == "null" || strings.TrimSpace(rawAction) == ""
+
+		if isActionMissing && isFinishCategory(rawMap) {
+			finishBytes, _ := json.Marshal("finish")
+			rawMap["action"] = finishBytes
 		}
 
 		if _, hasAction := rawMap["action"]; !hasAction {
@@ -7342,10 +7371,17 @@ func abortAgentExecution(ctx context.Context, execution WorkflowExecution, start
 		}
 	}
 
+	if os.Getenv("STANDALONE") == "true" {
+		standalone = true
+		project.CacheDb = true
+	}
+
 	// Overwrite agent from scratch
-	newExec, err := GetWorkflowExecution(ctx, execution.ExecutionId)
-	if err == nil {
-		execution = *newExec
+	if !standalone {
+		newExec, err := GetWorkflowExecution(ctx, execution.ExecutionId)
+		if err == nil {
+			execution = *newExec
+		}
 	}
 
 	// Fallback to refreshed execution if not found yet
@@ -7367,7 +7403,7 @@ func abortAgentExecution(ctx context.Context, execution WorkflowExecution, start
 	// Check if result contains AgentOutput mapping as string
 	agentOutput := AgentOutput{}
 	if len(foundResult.Result) > 0 {
-		err = json.Unmarshal([]byte(foundResult.Result), &agentOutput)
+		err := json.Unmarshal([]byte(foundResult.Result), &agentOutput)
 		if err != nil {
 			log.Printf("[ERROR][%s] abortAgentExecution: failed to parse AgentOutput from result. This is NOT critical. Details: %s", execution.ExecutionId, err)
 		}
@@ -7504,10 +7540,15 @@ func abortAgentExecution(ctx context.Context, execution WorkflowExecution, start
 		execution.Results = append(execution.Results, abortResult)
 	}
 
-	// Save to DB immediately so callers (like PrepareSingleAction) see the abort state
-	SetWorkflowExecution(ctx, execution, true)
+	actionCacheId := fmt.Sprintf("%s_%s_result", execution.ExecutionId, startNode.ID)
+	_ = SetCache(ctx, actionCacheId, marshalledOutput, 600)
 
-	go sendAgentActionSelfRequest("FAILURE", execution, abortResult)
+	if !standalone {
+		// Save to DB immediately so callers (like PrepareSingleAction) see the abort state
+		SetWorkflowExecution(ctx, execution, true)
+
+		go sendAgentActionSelfRequest("FAILURE", execution, abortResult)
+	}
 
 	return startNode, errors.New(reason)
 }
@@ -7814,9 +7855,11 @@ func ReduceAgentResponseData(rawResponse []byte, dataFilter string, fieldsNeeded
 func getTemplateContext(ctx context.Context, template string, execution WorkflowExecution) (string, string, []string, error) {
 	// FIXME: Handle dynamic templates here too, based on user input
 
-	switch template {
-	case "workflow-edit", "edit-workflow", "build-workflows", "workflow-builder":
+	if isWorkflowBuilderTemplate(template) {
 		return buildWorkflowEditContext(ctx, execution)
+	}
+
+	switch template {
 	case "computer-use", "host-monitor-control":
 		return buildComputerUseContext(ctx, execution)
 	case "incident-response", "incident-handler":
@@ -7830,6 +7873,223 @@ func getTemplateContext(ctx context.Context, template string, execution Workflow
 
 // Control a computer (Computer-Use)
 // Toolset: Screenshot, mouse & kb. CLI. API.
+// getComputerUseActions returns the built-in osctrl / Computer-Use actions
+// supported across standalone, cloud, and onprem environments.
+func getComputerUseActions() []WorkflowAppAction {
+	return []WorkflowAppAction{
+		{
+			Name:        "execute_command",
+			Label:       "Execute Command",
+			Description: "Execute a shell/terminal command on the system in the active workspace directory",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "cmd",
+					Description: "Command to execute",
+					Required:    true,
+				},
+			},
+		},
+		{
+			Name:        "list_files",
+			Label:       "List Files",
+			Description: "List files and directories in the active workspace or a specified path",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Optional relative or absolute directory path (defaults to active workspace)",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "find_files",
+			Label:       "Find Files",
+			Description: "Recursively find files and directories in the workspace by name or glob pattern (e.g. *.go)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "pattern",
+					Description: "Optional file name substring or glob pattern (e.g. *.go, bridge.go)",
+					Required:    false,
+				},
+				{
+					Name:        "path",
+					Description: "Optional directory path (or comma-separated paths) to search within (defaults to active workspace)",
+					Required:    false,
+				},
+				{
+					Name:        "max_depth",
+					Description: "Optional maximum directory recursion depth (defaults to 8)",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "read_file",
+			Label:       "Read File",
+			Description: "Read line-numbered text contents of a file in the workspace (optionally within a specific line range)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Relative or absolute path to the file",
+					Required:    true,
+				},
+				{
+					Name:        "start_line",
+					Description: "Optional 1-indexed starting line number",
+					Required:    false,
+				},
+				{
+					Name:        "end_line",
+					Description: "Optional 1-indexed ending line number (inclusive)",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "edit_file",
+			Label:       "Edit File",
+			Description: "Modify a specific section of an existing file by replacing target_content with replacement_content",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Relative or absolute path to the file to modify",
+					Required:    true,
+				},
+				{
+					Name:        "target_content",
+					Description: "Exact existing text block in the file to replace",
+					Required:    true,
+				},
+				{
+					Name:        "replacement_content",
+					Description: "New text content to replace target_content with",
+					Required:    true,
+				},
+				{
+					Name:        "start_line",
+					Description: "Optional 1-indexed start line to scope the replacement",
+					Required:    false,
+				},
+				{
+					Name:        "end_line",
+					Description: "Optional 1-indexed end line to scope the replacement",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "write_file",
+			Label:       "Write File",
+			Description: "Create a new file or overwrite the entire content of a file in the workspace",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Relative or absolute path to the file",
+					Required:    true,
+				},
+				{
+					Name:        "content",
+					Description: "Full content to write to the file",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "create_file",
+			Label:       "Create File",
+			Description: "Create a new file in the workspace (automatically creates parent directories)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Relative or absolute path to the new file",
+					Required:    true,
+				},
+				{
+					Name:        "content",
+					Description: "Optional initial content for the file",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "create_directory",
+			Label:       "Create Directory",
+			Description: "Create a new directory/folder in the workspace (creates parent directories as needed)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "path",
+					Description: "Relative or absolute path to the new directory",
+					Required:    true,
+				},
+			},
+		},
+		{
+			Name:        "search_files",
+			Label:       "Search Files",
+			Description: "Search across all files in the workspace for matching text or regular expressions (returns file:line matches)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "query",
+					Description: "Text or regex pattern to search for across files",
+					Required:    true,
+				},
+				{
+					Name:        "path",
+					Description: "Optional directory or file path (or comma-separated paths) to search in (defaults to active workspace)",
+					Required:    false,
+				},
+				{
+					Name:        "max_depth",
+					Description: "Optional maximum directory recursion depth (defaults to 6)",
+					Required:    false,
+				},
+				{
+					Name:        "file_pattern",
+					Description: "Optional file glob filter (e.g. *.go, *.js)",
+					Required:    false,
+				},
+				{
+					Name:        "is_regex",
+					Description: "Optional boolean ('true'/'false') to enable regex matching",
+					Required:    false,
+				},
+			},
+		},
+		{
+			Name:        "list_processes",
+			Label:       "List Processes",
+			Description: "List currently running OS processes on the host",
+		},
+		{
+			Name:        "list_installed_software",
+			Label:       "List Installed Software",
+			Description: "List installed software and applications on the host",
+		},
+		{
+			Name:        "take_screenshot",
+			Label:       "Take Screenshot",
+			Description: "Capture display screenshot metadata and active window UI element tree",
+		},
+		{
+			Name:        "inspect_ui",
+			Label:       "Inspect UI",
+			Description: "Inspect the currently focused foreground window and UI element tree",
+		},
+		{
+			Name:        "remote_control",
+			Label:       "Remote Control",
+			Description: "Execute OS mouse and keyboard automation actions (mouse.move, mouse.click, mouse.drag, keyboard.type, keyboard.press, keyboard.hotkey, system.wait)",
+			Parameters: []WorkflowAppActionParameter{
+				{
+					Name:        "actions",
+					Description: `JSON array or batch of actions, e.g. [{"op":"mouse.move","params":{"x":500,"y":500}}] or [{"op":"mouse.click","params":{"x":500,"y":500,"button":"left"}}] or [{"op":"keyboard.type","params":{"text":"hello"}}]`,
+					Required:    true,
+				},
+			},
+		},
+	}
+}
+
 func buildComputerUseContext(ctx context.Context, execution WorkflowExecution) (string, string, []string, error) {
 
 	// Question: Can this be done in a "specialised" fashion as well?
@@ -7840,6 +8100,7 @@ You are an autonomous Computer-Using Agent interacting with a desktop/browser en
 
 # RULES & RESPONSIBILITIES
 - For terminal commands, always assume they do not exist by testing them first. If running bash scripts, always validate the output. STDOUT is captured.
+- Prefer direct osctrl / Computer-Use actions when available (` + "`execute_command`" + `, ` + "`list_files`" + `, ` + "`find_files`" + `, ` + "`read_file`" + `, ` + "`edit_file`" + `, ` + "`write_file`" + `, ` + "`create_file`" + `, ` + "`create_directory`" + `, ` + "`search_files`" + `, ` + "`list_processes`" + `, ` + "`list_installed_software`" + `, ` + "`take_screenshot`" + `, ` + "`inspect_ui`" + `, ` + "`remote_control`" + `).
 - Use the 'post_control_mouse_and_keyboard' function for keyboard & mouse control if it is available. You can chain together escaped JSON commands in the the "actions" array using the operations detailed below. 
 - If an action produces no state change in the new screenshot, do NOT repeat the exact same action. Try an alternative input method (e.g., press Enter instead of clicking 'Search', or scroll to reveal hidden UI elements).
 - When an action takes more than 30 seconds, it will return an execution_id and authorization key to be used for polling results. When polling, always add 30 second or more delay. 
@@ -7889,6 +8150,7 @@ When choosing one or more hostnames, NEVER guess which host. When available, ALW
 
 	requiredApps := resolveAllowedApps(ctx, execution, orgId, []string{
 		"app:48a954b9440b3913b8a2620e57b94a75:shuffle_host_monitors",
+		"app:osctrl",
 	}, "shuffle-security_monitors", "host-monitor-control")
 
 	permissionsPolicy := buildAgentPermissionsPolicy(ctx, orgId, "host-monitor-control")
@@ -7923,9 +8185,25 @@ func buildWorkflowEditContext(ctx context.Context, execution WorkflowExecution) 
 You MUST use this exact workflow_id in every single put_agent_update operation. DO NOT try to guess or create a new one.`, targetWorkflowId)
 	}
 
-	systemRule := `[SECONDARY]: You are an autonomous workflow-building agent. You build or edit workflows that will eventually automate the task. Only use the special actions built for you — put_agent_update is the primary one you will use. If the user requests an integration that is not in your current context, you can still fetch its actions by passing the requested app name to the post_get_app_actions_summary action on the shuffle_apps tool. The system will automatically search for the app and return its list of available actions.
+	systemRule := `[SECONDARY]: You are an autonomous workflow-building agent. You build or edit workflows that will eventually automate the task. Only use the special actions built for you — put_agent_update is the primary one you will use. If the user requests an integration that is not in Available Apps, it can still be used: call post_get_app_actions_summary on the shuffle_apps tool with body {"app_names": ["<app name>"]} BEFORE anything else. It searches every public app and returns its app_id and actions. Never ask the user for an app ID, and never replace a requested app with an HTTP node when the lookup finds it. Only if the lookup finds nothing, tell the user the app wasn't found.
+
+The lookup also says what the user has to do:
+- "setup_url" present: the app needs credentials the user hasn't added. Build the node anyway with the returned app_id (adding it activates the app). Then use the ask action with a markdown link, e.g. "Google Sheets needs to be authenticated before this workflow can run. [Authenticate Google Sheets](<setup_url>), then reply **done**." Ask once for all such apps together. When the user replies, call the lookup again; once "authenticated" is true, run put_agent_update with "operations": [{"op": "save_workflow"}] so the credentials are attached to the node. If it is still not authenticated, finish and tell the user the node will need credentials before it runs.
+- no "setup_url": the app is ready, just build with it.
+
+The user sees the "reason" of every decision as progress while you work, so write it as one short, plain sentence about what you are doing and why (e.g. "Looking up Google Sheets to find its append action"). No JSON or IDs in it. When you ask the user something, keep the question short; if there are a few clear options, put them as a numbered list. Your finish output should briefly list what you changed.
 
 Only ask the user for information when it is genuinely unavailable through any allowed action. Use get_minimal_workflow to fetch the latest workflow state whenever you need to inspect or verify what is currently in the workflow — prefer this over relying on stale context.
+
+Runs and checks:
+- When the user says a run failed, didn't work, or asks you to check it, call get_workflow_run FIRST (execution_id latest_failed) and base your fix on its real errors and "references". Don't guess. Use get_workflow_runs to find a specific run.
+- To see or undo changes, use get_workflow_revisions, post_compare_workflow and post_revert_workflow. Before reverting the whole workflow, ask the user unless they asked for it; then call it with confirm=true.
+- These workflow tools return "next". When unsure what to do, follow it.
+- Errors inside a run (HTTP 401/403, invalid tokens, credentials) are the workflow's errors, not failures of your own tool call: don't stop for them. Credential errors can't be fixed by editing nodes: get the app's setup_url with post_get_app_actions_summary and ask the user to authenticate.
+- A run that started before the workflow was last saved used an older version. Ask the user to re-run before judging your fix.
+- put_agent_update returns "validation". Fix its errors before you tell the user you're done.
+- Your messages and finish output render in a chat that colors two markdown forms, so use them for results the user must notice: a quote starting with [!ERROR], [!WARNING] or [!SUCCESS] on its own line (e.g. "> [!ERROR]" then "> Google Sheets rejected the body: HTTP 400"), and statuses as inline code, wrapped in single backticks (FAILED, SUCCESS, HTTP 400). Use at most one or two callouts per message; plain text for everything else.
+- shuffle_workflows_builder actions run immediately, so never set "delay" on them. After post_run_workflow, check the run with get_workflow_run; if it's still running after one more check, finish and give the user the run ID instead of waiting.
 
 Payload Structure
 
@@ -8091,6 +8369,19 @@ Only provide the fields you actually want to change.
 }
 }
 
+To swap a node to another app or action (e.g. an HTTP node to Google Sheets), use edit_node with the new app_id and action_name. The node keeps its id, label, position and branches, and its parameters become those of the new action, so pass the values for them:
+{
+"op": "edit_node",
+"id": "<real_node_id>",
+"data": {
+  "app_id": "<app_id from the app lookup>",
+  "action_name": "<action of that app>",
+  "parameters": [
+    { "name": "<parameter of that action>", "value": "<value>" }
+  ]
+}
+}
+
 4. DELETING OR MOVING
 { "op": "delete_node", "node_type": "action", "id": "<real_node_id>" }
 { "op": "delete_branch", "id": "<real_branch_id>" }
@@ -8154,7 +8445,10 @@ CRITICAL RULES FOR THE AGENT
 1. Handling Errors: If you make a mistake, the API will reject your request and tell you EXACTLY which operation failed and why (e.g., "Operation 1 failed: app_id is required"). Read the error carefully, fix the specific missing or incorrect field, and try again.
 2. Special actions are built exclusively for you. put_agent_update is the core action that does most of the heavy lifting.
 3. Use get_minimal_workflow to fetch the current workflow state only whenever you need it.
-4. Try not to use parallel decision calling; always do sequential tool calls.`
+4. Try not to use parallel decision calling; always do sequential tool calls.
+5. Verify before you report: put_agent_update returns the updated workflow. Check that the nodes you changed now have the app, action and parameter values you intended before you tell the user it's done. If they don't, fix it first.
+6. Asking for credentials is not asking for approval. If you need both, ask for the approval separately and wait for an explicit yes.
+7. Report runs as they are: a workflow run is only done when get_workflow_run says FINISHED or ABORTED. Report each node from its own result. If a node has no result yet, say it has not run. If the run is still EXECUTING after a few checks, tell the user it looks stuck and name the node it is waiting on. Never describe a step that has no result as done or in progress.`
 
 	templateContext := fmt.Sprintf(`%s
 
@@ -8755,24 +9049,31 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 	var err error
 	aiStarttime := time.Now().UnixMilli()
 
+	if os.Getenv("STANDALONE") == "true" {
+		standalone = true
+		project.CacheDb = true
+	}
+
 	// Ensure we merge all prior node results from DB so earlier nodes (e.g. Shuffle Tools) are never clobbered or lost
-	if freshExecution, fetchErr := GetWorkflowExecution(ctx, execution.ExecutionId); fetchErr == nil && freshExecution != nil && len(freshExecution.Results) > 0 {
-		if len(execution.Results) == 0 {
-			execution.Results = freshExecution.Results
-		} else {
-			for _, dbRes := range freshExecution.Results {
-				if dbRes.Action.ID == startNode.ID {
-					continue
-				}
-				found := false
-				for _, curRes := range execution.Results {
-					if curRes.Action.ID == dbRes.Action.ID {
-						found = true
-						break
+	if !standalone {
+		if freshExecution, fetchErr := GetWorkflowExecution(ctx, execution.ExecutionId); fetchErr == nil && freshExecution != nil && len(freshExecution.Results) > 0 {
+			if len(execution.Results) == 0 {
+				execution.Results = freshExecution.Results
+			} else {
+				for _, dbRes := range freshExecution.Results {
+					if dbRes.Action.ID == startNode.ID {
+						continue
 					}
-				}
-				if !found {
-					execution.Results = append(execution.Results, dbRes)
+					found := false
+					for _, curRes := range execution.Results {
+						if curRes.Action.ID == dbRes.Action.ID {
+							found = true
+							break
+						}
+					}
+					if !found {
+						execution.Results = append(execution.Results, dbRes)
+					}
 				}
 			}
 		}
@@ -8829,8 +9130,21 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 		execution.Workflow.OrgId = execution.ExecutionOrg
 	}
 
+	testCase := ""
+	for _, param := range startNode.Parameters {
+		if param.Name == "test_case" && len(strings.TrimSpace(param.Value)) > 0 {
+			testCase = strings.TrimSpace(param.Value)
+			break
+		}
+	}
+
+	isTestMode := false
+	if len(testCase) > 0 {
+		isTestMode = true
+	}
+
 	// Validate On-Prem Configuration immediately
-	if project.Environment == "onprem" {
+	if project.Environment == "onprem" && !isTestMode {
 		cloudSyncConfigured := false
 		if len(execution.Workflow.OrgId) > 0 {
 			if validationOrg, orgErr := GetOrg(ctx, execution.Workflow.OrgId); orgErr == nil {
@@ -8914,7 +9228,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 
 	llmStatusCode := 0
 	parsedAgentInput := ""
-	if hasConditions || len(parsingBody) > 0 {
+	if !standalone && (hasConditions || len(parsingBody) > 0) {
 		marshalledBody, err := json.Marshal(parsingBody)
 		if err == nil && len(marshalledBody) > 0 {
 			repeaterNode := Action{}
@@ -9095,6 +9409,8 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 		}
 	}
 
+	// Backend notes (e.g. failed app lookups) go in a system message so they never show up as the user's own text
+	systemNote := ""
 	imagesIncluded := []string{}
 	imageDetail := openai.ImageURLDetailAuto // low, high, original, auto (let the model decide)
 	for _, param := range startNode.Parameters {
@@ -9106,6 +9422,10 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 			userMessage = param.Value
 
 			parsedAgentInput = userMessage
+		}
+
+		if param.Name == "system_note" {
+			systemNote = strings.TrimSpace(param.Value)
 		}
 
 		if param.Name == "enable_questions" && strings.ToLower(param.Value) == "true" {
@@ -9192,7 +9512,239 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 					continue
 				}
 
-				sortedAppActions := getPrioritisedAppActions(ctx, trimmedActionStr, 15)
+				var sortedAppActions []WorkflowAppAction
+				if trimmedActionStr == "osctrl" || trimmedActionStr == "subflow:osctrl" || trimmedActionStr == "computer-use" || trimmedActionStr == "computer_use" {
+					sortedAppActions = getComputerUseActions()
+					if false {
+						_ = []WorkflowAppAction{
+						{
+							Name:        "execute_command",
+							Label:       "Execute Command",
+							Description: "Execute a shell/terminal command on the local system in the active workspace directory",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "cmd",
+									Description: "Command to execute",
+									Required:    true,
+								},
+							},
+						},
+						{
+							Name:        "list_files",
+							Label:       "List Files",
+							Description: "List files and directories in the active workspace or a specified path",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Optional relative or absolute directory path (defaults to active workspace)",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "find_files",
+							Label:       "Find Files",
+							Description: "Recursively find files and directories in the workspace by name or glob pattern (e.g. *.go)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "pattern",
+									Description: "Optional file name substring or glob pattern (e.g. *.go, bridge.go)",
+									Required:    false,
+								},
+								{
+									Name:        "path",
+									Description: "Optional directory path (or comma-separated paths) to search within (defaults to active workspace)",
+					Required:    false,
+				},
+				{
+					Name:        "max_depth",
+					Description: "Optional maximum directory recursion depth (defaults to 8)",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "read_file",
+							Label:       "Read File",
+							Description: "Read line-numbered text contents of a file in the workspace (optionally within a specific line range)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Relative or absolute path to the file",
+									Required:    true,
+								},
+								{
+									Name:        "start_line",
+									Description: "Optional 1-indexed starting line number",
+									Required:    false,
+								},
+								{
+									Name:        "end_line",
+									Description: "Optional 1-indexed ending line number (inclusive)",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "edit_file",
+							Label:       "Edit File",
+							Description: "Modify a specific section of an existing file by replacing target_content with replacement_content",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Relative or absolute path to the file to modify",
+									Required:    true,
+								},
+								{
+									Name:        "target_content",
+									Description: "Exact existing text block in the file to replace",
+									Required:    true,
+								},
+								{
+									Name:        "replacement_content",
+									Description: "New text content to replace target_content with",
+									Required:    true,
+								},
+								{
+									Name:        "start_line",
+									Description: "Optional 1-indexed start line to scope the replacement",
+									Required:    false,
+								},
+								{
+									Name:        "end_line",
+									Description: "Optional 1-indexed end line to scope the replacement",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "write_file",
+							Label:       "Write File",
+							Description: "Create a new file or overwrite the entire content of a file in the workspace",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Relative or absolute path to the file",
+									Required:    true,
+								},
+								{
+									Name:        "content",
+									Description: "Full content to write to the file",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "create_file",
+							Label:       "Create File",
+							Description: "Create a new file in the workspace (automatically creates parent directories)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Relative or absolute path to the new file",
+									Required:    true,
+								},
+								{
+									Name:        "content",
+									Description: "Optional initial content for the file",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "create_directory",
+							Label:       "Create Directory",
+							Description: "Create a new directory/folder in the workspace (creates parent directories as needed)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "path",
+									Description: "Relative or absolute path to the new directory",
+									Required:    true,
+								},
+							},
+						},
+						{
+							Name:        "search_files",
+							Label:       "Search Files",
+							Description: "Search across all files in the workspace for matching text or regular expressions (returns file:line matches)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "query",
+									Description: "Text or regex pattern to search for across files",
+									Required:    true,
+								},
+								{
+									Name:        "path",
+									Description: "Optional directory or file path (or comma-separated paths) to search in (defaults to active workspace)",
+					Required:    false,
+				},
+				{
+					Name:        "max_depth",
+					Description: "Optional maximum directory recursion depth (defaults to 6)",
+									Required:    false,
+								},
+								{
+									Name:        "file_pattern",
+									Description: "Optional file glob filter (e.g. *.go, *.js)",
+									Required:    false,
+								},
+								{
+									Name:        "is_regex",
+									Description: "Optional boolean ('true'/'false') to enable regex matching",
+									Required:    false,
+								},
+							},
+						},
+						{
+							Name:        "list_processes",
+							Label:       "List Processes",
+							Description: "List currently running OS processes on the host",
+						},
+						{
+							Name:        "list_installed_software",
+							Label:       "List Installed Software",
+							Description: "List installed software and applications on the host",
+						},
+						{
+							Name:        "take_screenshot",
+							Label:       "Take Screenshot",
+							Description: "Capture display screenshot metadata and active window UI element tree",
+						},
+						{
+							Name:        "inspect_ui",
+							Label:       "Inspect UI",
+							Description: "Inspect the currently focused foreground window and UI element tree",
+						},
+						{
+							Name:        "remote_control",
+							Label:       "Remote Control",
+							Description: "Execute OS mouse and keyboard automation actions (mouse.move, mouse.click, mouse.drag, keyboard.type, keyboard.press, keyboard.hotkey, system.wait)",
+							Parameters: []WorkflowAppActionParameter{
+								{
+									Name:        "actions",
+									Description: `JSON array or batch of actions, e.g. [{"op":"mouse.move","params":{"x":500,"y":500}}] or [{"op":"mouse.click","params":{"x":500,"y":500,"button":"left"}}] or [{"op":"keyboard.type","params":{"text":"hello"}}]`,
+									Required:    true,
+								},
+							},
+						},
+					}
+					}
+					trimmedActionStr = "osctrl"
+				} else {
+					sortedAppActions = getPrioritisedAppActions(ctx, trimmedActionStr, 15)
+					if strings.Contains(trimmedActionStr, "shuffle_host_monitors") {
+						existingNames := make(map[string]bool, len(sortedAppActions))
+						for _, act := range sortedAppActions {
+							existingNames[act.Name] = true
+						}
+						for _, cuAct := range getComputerUseActions() {
+							if !existingNames[cuAct.Name] {
+								sortedAppActions = append(sortedAppActions, cuAct)
+							}
+						}
+					}
+
+				}
 
 				// Sort alphabetically so the action list is byte-for-byte identical across every LLM loop, keeping the prompt cache prefix stable.
 				sort.Slice(sortedAppActions, func(i, j int) bool {
@@ -9229,7 +9781,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 				}
 
 				if len(sortedAppActions) > 0 {
-					specificAppMetadata += fmt.Sprintf("\n\n**Available actions and fields for Tool '%s'**:\n", baseToolName)
+					specificAppMetadata += fmt.Sprintf("\n\n**Available actions and fields for Tool '%s'**:\nbody= is one JSON field: fill the <...> values in its example (arrays and objects stay JSON, not strings) and send the whole JSON as the single field \"body\". Never send its keys as separate fields.\n", baseToolName)
 
 					previousDesc := ""
 					for counter, sortedAppAction := range sortedAppActions {
@@ -9246,7 +9798,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 								}
 
 								if strings.HasPrefix(param.Example, "{") || strings.HasPrefix(param.Example, "[") {
-									newExample := strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(param.Example, "\n", ""), "\t", ""), "  ", ""), "\\\"", "\"")
+									newExample := bodyTemplateSlot.ReplaceAllString(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(param.Example, "\n", ""), "\t", ""), "  ", ""), "\\\"", "\""), "<$1>")
 									requiredParams = append(requiredParams, fmt.Sprintf("body=%s", newExample))
 								} else {
 									requiredParams = append(requiredParams, fmt.Sprintf("body"))
@@ -9298,7 +9850,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 							}
 
 							// Remove %s, %d etc to not screw up fmt
-							descString = fmt.Sprintf(" # %s", strings.ReplaceAll(strings.ReplaceAll(sortedAppAction.Description, "\\%", " "), "\n", ""))
+							descString = fmt.Sprintf(" # %s", strings.ReplaceAll(strings.ReplaceAll(sortedAppAction.Description, "\\%", " "), "\n", " "))
 						}
 
 						if descString == previousDesc {
@@ -9351,6 +9903,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 	oldAgentOutput := AgentOutput{}
 	previousAnswers := ""
 	continuationMessage := "" // Tracks user continuation text (new message sent to a finished agent)
+	workflowChangedNote := ""
 
 	marshalledDecisions := []byte{}
 	relevantDecisions := []AgentDecision{}
@@ -9418,7 +9971,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 			// Increment for this iteration
 			newLoopCount := trustedCount + 1
 			_ = SetCache(ctx, loopCacheKey, []byte(strconv.Itoa(newLoopCount)), 60)
-			maxLoops := 60
+			maxLoops := 100
 			if envVal := os.Getenv("AI_AGENT_MAX_STEPS"); envVal != "" {
 				if parsed, err := strconv.Atoi(envVal); err == nil {
 					maxLoops = parsed
@@ -9426,7 +9979,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 			}
 
 			if maxLoops <= 0 {
-				maxLoops = 60
+				maxLoops = 100
 			}
 
 			if newLoopCount >= maxLoops {
@@ -9690,6 +10243,12 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 
 						continuationMessage = field.Answer
 						foundContinuation = true
+
+						// Without this, the agent answers from its memory of a workflow that was since reverted or edited
+						if sessionWorkflowID := getAgentSessionWorkflowID(execution); isWorkflowBuilderTemplate(template) && len(sessionWorkflowID) > 0 && AgentWorkflowChangedSinceSeen(ctx, sessionWorkflowID) {
+							workflowChangedNote = fmt.Sprintf("SYSTEM NOTE: Workflow %s was changed outside this chat since you last read or edited it (for example reverted or edited by the user). What you saw before may be out of date. Call get_minimal_workflow before answering about the workflow or changing it.", sessionWorkflowID)
+							log.Printf("[INFO][%s] AI Agent continuation: workflow %s changed outside the chat, telling the agent to re-read it", execution.ExecutionId, sessionWorkflowID)
+						}
 						break
 					}
 				}
@@ -9722,7 +10281,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 	// This makes it so we can start from this index.
 	lastFinishedIndex += 1
 
-	if len(execution.Workflow.OrgId) > 0 {
+	if !standalone && len(execution.Workflow.OrgId) > 0 {
 		org, err := GetOrg(ctx, execution.Workflow.OrgId)
 		if err == nil && len(org.Id) > 0 {
 			metadata += fmt.Sprintf("Organization name: %s\n", org.Name)
@@ -9762,6 +10321,8 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 				metadata += fmt.Sprintf("\n\nAVAILABLE TOOLS: %s\n\n", strings.Join(decidedApps, ", "))
 			}
 		}
+	} else if len(decidedApps) > 0 {
+		metadata += fmt.Sprintf("\n\nAVAILABLE TOOLS: %s\n\n", strings.Join(decidedApps, ", "))
 	}
 
 	// Not necessary as it's directly injected instead
@@ -9825,7 +10386,7 @@ You are an Action Execution Agent that performs actions in third-party tools. Yo
 
 ### PHASE 2: RECOVERY & RETRY
 **Only proceed if the task is NOT done.**
-1. **Auth Failure (401/403):** STOP. Output: category="finish", action="finish", output="**Authentication Failed**".
+1. **Auth Failure (401/403):** STOP. Output: category="finish", action="finish", output saying which tool and action failed and the reason from its response. Never guess which app's credentials are wrong.
 2. **General Failure:**
    - If "runs" >= 5: STOP. Output: category="finish", action="finish", output="**Task Failed**".
    - If "runs" < 5: RETRY same action. Reason: "Attempt [runs+1]/5."
@@ -9848,12 +10409,13 @@ You are an Action Execution Agent that performs actions in third-party tools. Yo
 	- Do NOT ask the same question again when an answer already exists in prior context.
 
 5. **Action Selection & Risk Assessment:**
-   - Select the tool that performs the *next logical step*.
+   - Select the tool(s) that perform the *next logical step(s)*.
    - **Destructive Guard:**
      - If action is DESTRUCTIVE (stop/delete/remove) -> Set "approval_required": true on the action/tool. 
 
-6. **Validation & Continuation:**
-   - Decisions can be dependant. Make sure to validate the output of one decision before proceeding to the next. If you need to run multiple steps, run them and validate each time.
+6. **Validation & Continuation (Parallel vs. Sequential):**
+   - Decisions can be dependent. Always validate the output of one step before proceeding to dependent steps in the next turn. Do NOT chain unvalidated dependent actions in a single response.
+   - When multiple actions are **independent** and do NOT depend on each other's output (e.g., querying multiple sources, inspecting multiple files/hosts, or running independent checks), output them together in the JSON array with the **same index "i"** so they execute concurrently in parallel and are awaited together before the next validation turn.
 
 %s
 
@@ -9866,7 +10428,7 @@ data_filter:
 
 [
   {
-    "i": 0, // For paralell actions, re-use the same index for related actions 
+    "i": 0, // For parallel actions in the same turn, re-use the same index across all decisions in this array.
     "action": "exact_name", // Name of the function/action WITHOUT parameters. Use "finish" if done/answering, "ask" if asking. JUST add the name.
     "category": "singul", // Use "singul" for actions. Use "finish" if done. Use "standalone" ONLY if asking
     "tool": "tool_name", // Name of the tool. Use "core" for finish/ask
@@ -9889,15 +10451,25 @@ data_filter:
 	// earlier (before the "action" parameter merge), no need to fetch them again here.
 
 	agentReasoningEffort := "low"
-	newReasoningEffort := os.Getenv("AI_AGENT_REASONING_EFFORT")
+	if aiReasoningEffort == "low" || aiReasoningEffort == "medium" || aiReasoningEffort == "high" {
+		agentReasoningEffort = aiReasoningEffort
+	} else if aiReasoningEffort == "minimal" || aiReasoningEffort == "off" || aiReasoningEffort == "none" {
+		agentReasoningEffort = ""
+	}
+
+	newReasoningEffort := strings.ToLower(strings.TrimSpace(os.Getenv("AI_AGENT_REASONING_EFFORT")))
 	if len(newReasoningEffort) > 0 {
-		if newReasoningEffort == "minimal" || newReasoningEffort == "low" || newReasoningEffort == "medium" || newReasoningEffort == "high" {
+		if newReasoningEffort == "low" || newReasoningEffort == "medium" || newReasoningEffort == "high" {
 			agentReasoningEffort = newReasoningEffort
+		} else if newReasoningEffort == "minimal" || newReasoningEffort == "off" || newReasoningEffort == "none" {
+			agentReasoningEffort = ""
 		}
 	}
 
-	if foundReasoning == "minimal" || foundReasoning == "low" || foundReasoning == "medium" || foundReasoning == "high" {
+	if foundReasoning == "low" || foundReasoning == "medium" || foundReasoning == "high" {
 		agentReasoningEffort = foundReasoning
+	} else if foundReasoning == "minimal" || foundReasoning == "off" || foundReasoning == "none" {
+		agentReasoningEffort = ""
 	}
 
 	added := false
@@ -9973,6 +10545,13 @@ data_filter:
 		})
 	}
 
+	if len(systemNote) > 0 {
+		primaryMessages = append(primaryMessages, openai.ChatCompletionMessage{
+			Role:    openai.ChatMessageRoleSystem,
+			Content: systemNote,
+		})
+	}
+
 	completionRequest := openai.ChatCompletionRequest{
 		Model:           aiModel,
 		Messages:        primaryMessages,
@@ -10026,9 +10605,6 @@ data_filter:
 	} else {
 		// For on-prem
 		completionRequest.MaxCompletionTokens = aiMaxTokens
-		if aiReasoningEffort != "" {
-			completionRequest.ReasoningEffort = aiReasoningEffort
-		}
 	}
 
 	if len(marshalledDecisions) > 4 {
@@ -10122,6 +10698,12 @@ data_filter:
 				Content: fmt.Sprintf("ORIGINAL REQUEST (already completed, visible in HISTORY): %s", userMessage),
 			})
 		}
+		if len(workflowChangedNote) > 0 {
+			completionRequest.Messages = append(completionRequest.Messages, openai.ChatCompletionMessage{
+				Role:    openai.ChatMessageRoleUser,
+				Content: workflowChangedNote,
+			})
+		}
 		completionRequest.Messages = append(completionRequest.Messages, openai.ChatCompletionMessage{
 			Role:    openai.ChatMessageRoleUser,
 			Content: fmt.Sprintf("USER REQUEST: %s", continuationMessage),
@@ -10187,7 +10769,7 @@ data_filter:
 
 	billingOrgId := execution.Workflow.OrgId
 	var billingOrg *Org
-	if len(execution.Workflow.OrgId) > 0 {
+	if !standalone && len(execution.Workflow.OrgId) > 0 && !isTestMode {
 		currentOrg, orgErr := GetOrg(ctx, execution.Workflow.OrgId)
 		billingOrg = currentOrg
 
@@ -10282,13 +10864,24 @@ data_filter:
 			callInfo.AuthenticationId = startNode.AuthenticationId
 		}
 
-		output, err := RunAiQuery(
-			ctx,
-			callInfo,
-			"",
-			"",
-			completionRequest,
-		)
+		var output string
+		var err error
+		if isTestMode {
+			step := oldAgentOutput.LLMCallCount + 1
+			if oldAgentOutput.LLMCallCount == 0 && len(oldAgentOutput.LLMRequests) > 0 {
+				step = len(oldAgentOutput.LLMRequests) + 1
+			}
+			completionRequest.Stream = true
+			output, err = RunAiQueryMock(testCase, step, completionRequest, callInfo)
+		} else {
+			output, err = RunAiQuery(
+				ctx,
+				callInfo,
+				"",
+				"",
+				completionRequest,
+			)
+		}
 
 		if err != nil {
 			log.Printf("[ERROR][%s] AI Agent: Failed running AI query for action %s: %s", execution.ExecutionId, startNode.ID, err)
@@ -10722,6 +11315,7 @@ data_filter:
 
 		// Parse decisions using the refactored helper function
 		mappedDecisions, parsingErr := parseAgentDecisions(choicesString)
+
 		if len(mappedDecisions) == 0 {
 			if parsingErr == nil {
 				parsingErr = errors.New("no valid AgentDecision array or objects found in output")
@@ -10757,6 +11351,15 @@ data_filter:
 		allowedActions := []string{}
 		if len(allowedActionString) > 0 {
 			allowedActions = strings.Split(allowedActionString, ",")
+		}
+
+		if !createNextActions {
+			for idx := range mappedDecisions {
+				if mappedDecisions[idx].I != lastFinishedIndex {
+					log.Printf("[WARNING][%s] Setting initial decision index %d to %d", execution.ExecutionId, mappedDecisions[idx].I, lastFinishedIndex)
+					mappedDecisions[idx].I = lastFinishedIndex
+				}
+			}
 		}
 
 		agentOutput.Status = "RUNNING"
@@ -10820,10 +11423,12 @@ data_filter:
 			}
 
 			// Validate if user actively aborted the workflow while LLM query was in flight
-			if tmpExecution, fetchErr := GetWorkflowExecution(ctx, execution.ExecutionId); fetchErr == nil && tmpExecution != nil {
-				if tmpExecution.Status == "ABORTED" {
-					log.Printf("[INFO][%s] Workflow was aborted by user while LLM query was in flight. Stopping agent.", execution.ExecutionId)
-					return startNode, errors.New("Agent Workflow run was aborted")
+			if !standalone {
+				if tmpExecution, fetchErr := GetWorkflowExecution(ctx, execution.ExecutionId); fetchErr == nil && tmpExecution != nil {
+					if tmpExecution.Status == "ABORTED" {
+						log.Printf("[INFO][%s] Workflow was aborted by user while LLM query was in flight. Stopping agent.", execution.ExecutionId)
+						return startNode, errors.New("Agent Workflow run was aborted")
+					}
 				}
 			}
 
@@ -10836,13 +11441,10 @@ data_filter:
 				}
 			}
 
-			additions := 0
 			for _, mappedDecision := range mappedDecisions {
-				if mappedDecision.I < lastFinishedIndex {
-					log.Printf("[WARNING][%s] Setting decision index %d to last finished index %d + additions %d", execution.ExecutionId, mappedDecision.I, lastFinishedIndex, additions)
-
-					mappedDecision.I = lastFinishedIndex + additions
-					additions += 1
+				if mappedDecision.I != lastFinishedIndex {
+					log.Printf("[WARNING][%s] Setting decision index %d to last finished index %d", execution.ExecutionId, mappedDecision.I, lastFinishedIndex)
+					mappedDecision.I = lastFinishedIndex
 				}
 
 				if len(mappedDecision.RunDetails.Id) == 0 {
@@ -10929,7 +11531,9 @@ data_filter:
 					_ = SetCache(ctx, actionCacheId, []byte(initialResult), 600)
 				}
 
-				SetWorkflowExecution(ctx, execution, true)
+				if !standalone {
+					SetWorkflowExecution(ctx, execution, true)
+				}
 			}
 		}
 
@@ -11011,7 +11615,7 @@ data_filter:
 			agentOutput.Decisions[decisionIndex] = decision
 
 			// Handles approvals
-			if decision.ApprovalRequired && decision.Action != "ask" && decision.Action != "question" && (decision.Category == "singul" || decision.Category == "standalone") && (decision.RunDetails.Status == "" || decision.RunDetails.Status == "RUNNING") {
+			if !standalone && decision.ApprovalRequired && decision.Action != "ask" && decision.Action != "question" && (decision.Category == "singul" || decision.Category == "standalone") && (decision.RunDetails.Status == "" || decision.RunDetails.Status == "RUNNING") {
 				log.Printf("[DEBUG] Decision %d requires approval. SHOULD mark as waiting for approval (not implemented)...", decision.I)
 
 				if agentOutput.Decisions[decisionIndex].RunDetails.StartedAt == 0 {
@@ -11085,7 +11689,7 @@ data_filter:
 					}
 				}
 
-				if agentOutput.Decisions[decisionIndex].RunDetails.StartedAt == 0 {
+				if !standalone && agentOutput.Decisions[decisionIndex].RunDetails.StartedAt == 0 {
 
 					//http://localhost:3002/forms/9d327719-5ee3-43d9-a775-7b13d5add416?authorization=5fc12b1d-e418-47e0-9789-f6f82f8826df&reference_execution=9d327719-5ee3-43d9-a775-7b13d5add416&source_node=2cf6fc9b-f470-40b3-aa52-56ad2e1a952b&decision_id=UVrjdHiQ&backend_url=http://localhost:5002
 					mappedDecision := agentOutput.Decisions[decisionIndex]
@@ -11125,7 +11729,9 @@ data_filter:
 				agentOutput.Decisions[decisionIndex].RunDetails.StartedAt = time.Now().UnixMilli()
 				agentOutput.Decisions[decisionIndex].RunDetails.Status = "RUNNING"
 
-				go RunAgentDecisionAction(execution, agentOutput, agentOutput.Decisions[decisionIndex])
+				if !standalone {
+					go RunAgentDecisionAction(execution, agentOutput, agentOutput.Decisions[decisionIndex])
+				}
 
 			} else {
 				// 	if decision.Category == "standalone" || decision.Action == "add_tool" {
@@ -11148,7 +11754,7 @@ data_filter:
 					marshalledDecision, err := json.Marshal(decision)
 					if err != nil {
 						log.Printf("[ERROR] AI Agent: Failed marshalling decision in AI Agent decision handler: %s", err)
-					} else {
+					} else if !standalone {
 						actionResult := ActionResult{
 							ExecutionId:   execution.ExecutionId,
 							Authorization: execution.Authorization,
@@ -11251,11 +11857,13 @@ data_filter:
 			}
 			execution.Results[foundResultIndex].Status = "SUCCESS"
 			execution.Results[foundResultIndex].CompletedAt = agentOutput.CompletedAt
-			SetWorkflowExecution(ctx, execution, true)
+			if !standalone {
+				SetWorkflowExecution(ctx, execution, true)
 
-			log.Printf("[DEBUG][%s] About to call sendAgentActionSelfRequest for agent action %s", execution.ExecutionId, startNode.ID)
-			go sendAgentActionSelfRequest("SUCCESS", execution, execution.Results[foundResultIndex])
-		} else {
+				log.Printf("[DEBUG][%s] About to call sendAgentActionSelfRequest for agent action %s", execution.ExecutionId, startNode.ID)
+				go sendAgentActionSelfRequest("SUCCESS", execution, execution.Results[foundResultIndex])
+			}
+		} else if !standalone {
 			SetWorkflowExecution(ctx, execution, true)
 		}
 
@@ -11302,7 +11910,7 @@ data_filter:
 		*/
 	}
 
-	if createNextActions || agentOutput.Status == "FINISHED" {
+	if standalone || createNextActions || agentOutput.Status == "FINISHED" {
 		return startNode, nil
 	}
 
@@ -11444,6 +12052,12 @@ func GenerateSingulWorkflows(resp http.ResponseWriter, request *http.Request) {
 	if categoryAction.ActionName == "remove" || categoryAction.ActionName == "disable" || categoryAction.ActionName == "stop" {
 
 		if workflowErr == nil && workflow.OrgId == user.ActiveOrg.Id {
+			for _, trigger := range workflow.Triggers {
+				if trigger.TriggerType == "WEBHOOK" && len(trigger.ID) > 0 {
+					_ = DeleteKey(ctx, "hooks", trigger.ID)
+				}
+			}
+
 			// Delete the workflow
 			err = DeleteKey(ctx, "workflow", workflowId, user.ActiveOrg.Id)
 			if err != nil {
@@ -11477,12 +12091,32 @@ func GenerateSingulWorkflows(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
+	previousTriggers := []Trigger{}
+	if workflowErr == nil && workflow != nil {
+		previousTriggers = workflow.Triggers
+	}
+
 	newWorkflow, err := GetDefaultWorkflowByType(*workflow, user.ActiveOrg.Id, categoryAction)
 	if err != nil {
 		log.Printf("[ERROR] Failed to get default workflow in GenerateSingulWorkflows: %s", err)
 		resp.WriteHeader(http.StatusInternalServerError)
 		resp.Write([]byte(`{"success": false, "reason": "Failed to get default workflow for this category. Please contact support@shuffler.io"}`))
 		return
+	}
+
+	for _, oldTrigger := range previousTriggers {
+		if oldTrigger.TriggerType == "WEBHOOK" && len(oldTrigger.ID) > 0 {
+			stillExists := false
+			for _, newTrigger := range newWorkflow.Triggers {
+				if newTrigger.ID == oldTrigger.ID {
+					stillExists = true
+					break
+				}
+			}
+			if !stillExists {
+				_ = DeleteKey(ctx, "hooks", oldTrigger.ID)
+			}
+		}
 	}
 
 	workflow = &newWorkflow
@@ -11612,46 +12246,48 @@ func GenerateSingulWorkflows(resp http.ResponseWriter, request *http.Request) {
 							}
 						}
 
-						foundId := ""
-						if category == "cases" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Cases.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Cases.LargeImage
-							foundId = org.SecurityFramework.Cases.ID
-						} else if category == "communication" || category == "comms" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Communication.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Communication.LargeImage
-							foundId = org.SecurityFramework.Communication.ID
-						} else if category == "iam" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.IAM.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.IAM.LargeImage
-							foundId = org.SecurityFramework.IAM.ID
-						} else if category == "assets" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Assets.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Assets.LargeImage
-							foundId = org.SecurityFramework.Assets.ID
-						} else if category == "edr" || category == "eradication" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.EDR.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.EDR.LargeImage
-							foundId = org.SecurityFramework.EDR.ID
-						} else if category == "intel" {
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Intel.Name
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Intel.LargeImage
-							foundId = org.SecurityFramework.Intel.ID
-						} else if category == "network" {
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Network.LargeImage
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Network.Name
-							foundId = org.SecurityFramework.Network.ID
-						} else if category == "siem" {
-							workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.SIEM.LargeImage
-							workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.SIEM.Name
-							foundId = org.SecurityFramework.SIEM.ID
-						} else {
-							log.Printf("[ERROR] Invalid category '%s' for Singul action in workflow %s", category, workflow.ID)
-						}
+						if len(org.Id) == 36 {
+							foundId := ""
+							if category == "cases" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Cases.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Cases.LargeImage
+								foundId = org.SecurityFramework.Cases.ID
+							} else if category == "communication" || category == "comms" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Communication.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Communication.LargeImage
+								foundId = org.SecurityFramework.Communication.ID
+							} else if category == "iam" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.IAM.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.IAM.LargeImage
+								foundId = org.SecurityFramework.IAM.ID
+							} else if category == "assets" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Assets.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Assets.LargeImage
+								foundId = org.SecurityFramework.Assets.ID
+							} else if category == "edr" || category == "eradication" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.EDR.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.EDR.LargeImage
+								foundId = org.SecurityFramework.EDR.ID
+							} else if category == "intel" {
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Intel.Name
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Intel.LargeImage
+								foundId = org.SecurityFramework.Intel.ID
+							} else if category == "network" {
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.Network.LargeImage
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.Network.Name
+								foundId = org.SecurityFramework.Network.ID
+							} else if category == "siem" {
+								workflow.Actions[actionIndex].LargeImage = org.SecurityFramework.SIEM.LargeImage
+								workflow.Actions[actionIndex].Parameters[appParamIndex].Value = org.SecurityFramework.SIEM.Name
+								foundId = org.SecurityFramework.SIEM.ID
+							} else {
+								log.Printf("[ERROR] Invalid category '%s' for Singul action in workflow %s", category, workflow.ID)
+							}
 
-						if !ArrayContains(org.ActiveApps, foundId) {
-							orgChanged = true
-							org.ActiveApps = append(org.ActiveApps, foundId)
+							if len(foundId) > 0 && !ArrayContains(org.ActiveApps, foundId) {
+								orgChanged = true
+								org.ActiveApps = append(org.ActiveApps, foundId)
+							}
 						}
 					}
 				}
@@ -11682,11 +12318,8 @@ func GenerateSingulWorkflows(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	if orgChanged {
+	if orgChanged && org != nil && len(org.Id) == 36 {
 		go SetOrg(context.Background(), *org, org.Id)
-		if err != nil {
-			log.Printf("[ERROR] Failed updating org in GenerateSingulWorkflows: %s", err)
-		}
 	}
 
 	err = SetWorkflow(ctx, *workflow, workflow.ID)
@@ -11696,6 +12329,8 @@ func GenerateSingulWorkflows(resp http.ResponseWriter, request *http.Request) {
 		resp.Write([]byte(`{"success": false, "reason": "Failed to set workflow"}`))
 		return
 	}
+
+	_ = SetWorkflowRevision(ctx, *workflow)
 
 	/*
 		if debug {
@@ -11722,6 +12357,10 @@ curl https://shuffler.io/api/v1/chat/completions -sN -H "Authorization: Bearer "
 }'
 */
 func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage string, incomingRequest ...openai.ChatCompletionRequest) (string, error) {
+	if os.Getenv("STANDALONE") == "true" {
+		standalone = true
+		project.CacheDb = true
+	}
 
 	currentModel := model
 	if ctx == nil {
@@ -11762,7 +12401,7 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		defaultCreds = true
 	}
 
-	isStandalone := standalone || os.Getenv("STANDALONE") == "true" || os.Getenv("SHUFFLE_STANDALONE") == "true"
+	isStandalone := standalone || os.Getenv("STANDALONE") == "true" || os.Getenv("SHUFFLE_STANDALONE") == "true" || strings.HasPrefix(info.Caller, "orborus")
 
 	hasExplicitCallInfo := false
 	if isStandalone && len(info.Url) > 0 && len(info.ApiKey) > 0 {
@@ -11820,6 +12459,27 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 				apiKey = customKey
 				if len(customUrl) > 0 {
 					aiRequestUrl = customUrl
+				} else if strings.HasPrefix(strings.TrimSpace(customKey), "shfl_") {
+					if project.Environment == "cloud" {
+						foundApikey, foundRequestUrl, foundModel := GetGeminiCredentials(ctx)
+						if len(foundApikey) > 0 {
+							defaultCreds = true
+							apiKey = foundApikey
+							aiRequestUrl = foundRequestUrl
+							if len(foundModel) > 0 {
+								currentModel = foundModel
+							}
+						}
+					} else {
+						baseUrl := os.Getenv("SHUFFLE_BASE_URL")
+						if len(baseUrl) == 0 {
+							baseUrl = getBackendBaseUrl()
+						}
+						if len(baseUrl) == 0 || strings.Contains(strings.ToLower(baseUrl), "shuffle.security") {
+							baseUrl = "https://uk.shuffler.io"
+						}
+						aiRequestUrl = fmt.Sprintf("%s/api/v1", strings.TrimSuffix(baseUrl, "/"))
+					}
 				} else {
 					retUrl, _ := ValidateURLandModel("", currentModel)
 					if len(retUrl) > 0 {
@@ -11838,8 +12498,8 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 				if len(baseUrl) == 0 {
 					baseUrl = getBackendBaseUrl()
 				}
-				if len(baseUrl) == 0 {
-					baseUrl = "https://shuffler.io"
+				if len(baseUrl) == 0 || strings.Contains(strings.ToLower(baseUrl), "shuffle.security") {
+					baseUrl = "https://uk.shuffler.io"
 				}
 				aiRequestUrl = fmt.Sprintf("%s/api/v1", strings.TrimSuffix(baseUrl, "/"))
 			} else {
@@ -11912,9 +12572,9 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 	}
 
 	if isStandalone && len(info.ReasoningEffort) > 0 {
-		chatCompletion.ReasoningEffort = strings.ToLower(info.ReasoningEffort)
+		chatCompletion.ReasoningEffort = strings.ToLower(strings.TrimSpace(info.ReasoningEffort))
 	} else if len(os.Getenv("SHUFFLE_REASONING_EFFORT")) > 0 {
-		chatCompletion.ReasoningEffort = strings.ToLower(os.Getenv("SHUFFLE_REASONING_EFFORT"))
+		chatCompletion.ReasoningEffort = strings.ToLower(strings.TrimSpace(os.Getenv("SHUFFLE_REASONING_EFFORT")))
 	}
 
 	// FIXME: Too specific. Should be self-corrective.. :)
@@ -11970,6 +12630,11 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		}
 	}
 
+	normalizedReasoning := strings.ToLower(strings.TrimSpace(chatCompletion.ReasoningEffort))
+	if normalizedReasoning == "minimal" || normalizedReasoning == "off" || normalizedReasoning == "none" {
+		chatCompletion.ReasoningEffort = ""
+	}
+
 	// Gotta cut it back down, as it can get into 50+ etc
 	if len(chatCompletion.Messages) > 10 {
 		// Ensures we keep the system messages
@@ -12005,6 +12670,35 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		}
 	}
 
+	isShuffleModel := strings.EqualFold(strings.TrimSpace(currentModel), "shuffle-ai") || strings.EqualFold(strings.TrimSpace(currentModel), "shuffle-cloud")
+	if isShuffleModel {
+		currentModel = "gemini-3.8-flash"
+	}
+
+	// Hard guard: never send a Shuffle token (shfl_...) or Shuffle AI model to OpenAI's endpoint
+	if (strings.HasPrefix(strings.TrimSpace(apiKey), "shfl_") || isShuffleModel) && (len(aiRequestUrl) == 0 || strings.Contains(strings.ToLower(aiRequestUrl), "api.openai.com")) {
+		if project.Environment == "cloud" {
+			foundApikey, foundRequestUrl, foundModel := GetGeminiCredentials(ctx)
+			if len(foundApikey) > 0 {
+				defaultCreds = true
+				apiKey = foundApikey
+				aiRequestUrl = foundRequestUrl
+				if len(foundModel) > 0 {
+					currentModel = foundModel
+				}
+			}
+		} else {
+			baseUrl := os.Getenv("SHUFFLE_BASE_URL")
+			if len(baseUrl) == 0 {
+				baseUrl = getBackendBaseUrl()
+			}
+			if len(baseUrl) == 0 || strings.Contains(strings.ToLower(baseUrl), "shuffle.security") {
+				baseUrl = "https://uk.shuffler.io"
+			}
+			aiRequestUrl = fmt.Sprintf("%s/api/v1", strings.TrimSuffix(baseUrl, "/"))
+		}
+	}
+
 	if len(apiKey) == 0 {
 		return "", errors.New("No LLM apikey supplied AND no organization-specific key found. Please create a custom AI app authentication.")
 	}
@@ -12030,6 +12724,10 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 	// Fixes some model & url errors
 	config.EmptyMessagesLimit = 100000
+
+	config.HTTPClient = &http.Client{
+		Transport: aiTransport,
+	}
 	openaiClient := openai.NewClientWithConfig(config)
 
 	sysMsg := ""
@@ -12050,7 +12748,7 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 	estOtherTokens := int(math.Ceil(float64(len(otherMsg)) / 3.5))
 	totalEst := estSysTokens + estUserTokens + estOtherTokens
 
-	reasoning := "medium"
+	reasoning := "off"
 	if len(chatCompletion.ReasoningEffort) > 0 {
 		reasoning = chatCompletion.ReasoningEffort
 	}
@@ -12090,8 +12788,8 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 	outputTokens := 0
 	cachedTokens := 0
 	var lastError error
-	choicesMap := make(map[int]*openai.ChatCompletionChoice)
 	var fullResp openai.ChatCompletionResponse
+	var reasoningOutput string
 	for {
 		if cnt >= maxRetries {
 			if lastError != nil && strings.Contains(lastError.Error(), "429") {
@@ -12166,17 +12864,27 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 				return "", errors.New(fmt.Sprintf("Request from org %s with model '%s' exceeds the maximum number of tokens. %s", org, currentModel, err))
 			}
+			if strings.Contains(err.Error(), "timeout awaiting response headers") {
+				aiTransport.CloseIdleConnections()
+			}
 
-			lastError = err
+			// Some AI Providers might return multi-line error bodies. Flatten them so the whole error stays in ONE log entry instead of being split per line.
+			lastError = errors.New(strings.Join(strings.Fields(err.Error()), " "))
 
-			log.Printf("[ERROR][%s] Failed to create AI chat completion for URL '%s'. Retrying in 1 second (4): %s", info.ExecutionId, aiRequestUrl, err)
-			time.Sleep(sleepTimer * time.Second)
+			log.Printf("[ERROR][%s] Failed to create AI chat completion for URL '%s'. Attempt %d/%d: %s", info.ExecutionId, aiRequestUrl, cnt, maxRetries, lastError)
+			if cnt < maxRetries {
+				// Back off a bit more on each attempt (5s, 10s) to ride out 429 capacity errors
+				time.Sleep(sleepTimer * time.Duration(cnt) * time.Second)
+			}
 			continue
 		}
 
 		// 2. Iterate over the stream
 		iterations := 0
 		var streamErr error
+		contentOutput = ""
+		fullResp = openai.ChatCompletionResponse{}
+		choicesMap := make(map[int]*openai.ChatCompletionChoice)
 		for {
 			iterations += 1
 
@@ -12302,6 +13010,25 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 					contentOutput += chunk
 				}
+
+				// Capture reasoning tokens from stream delta if present
+				var rawDelta struct {
+					Choices []struct {
+						Delta struct {
+							ReasoningContent string `json:"reasoning_content"`
+							Reasoning        string `json:"reasoning"`
+						} `json:"delta"`
+					} `json:"choices"`
+				}
+				if json.Unmarshal(rawResp, &rawDelta) == nil && len(rawDelta.Choices) > 0 {
+					rChunk := rawDelta.Choices[0].Delta.ReasoningContent
+					if rChunk == "" {
+						rChunk = rawDelta.Choices[0].Delta.Reasoning
+					}
+					if rChunk != "" {
+						reasoningOutput += rChunk
+					}
+				}
 			} else if err != nil {
 				// If stream unmarshaling failed, check if rawResp was actually a full non-streaming ChatCompletionResponse
 				var nonStreamResp openai.ChatCompletionResponse
@@ -12328,13 +13055,19 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 		stream.Close()
 
+		if reasoningOutput != "" && !strings.Contains(contentOutput, "<thought>") {
+			contentOutput = "<thought>\n" + reasoningOutput + "\n</thought>\n\n" + contentOutput
+		}
+
 		// If the stream was interrupted (not a clean EOF), retry instead of returning partial output
 		if streamErr != nil && len(contentOutput) == 0 {
 			cnt += 1
 			lastError = fmt.Errorf("stream interrupted prematurely: %w", streamErr)
 			log.Printf("[WARNING][%s] AI_QUERY: LLM stream disconnected mid-response (attempt %d/%d), retrying: %v", info.ExecutionId, cnt, maxRetries, streamErr)
+
 			// Reset state for the retry
 			contentOutput = ""
+			reasoningOutput = ""
 			choicesMap = make(map[int]*openai.ChatCompletionChoice)
 			fullResp = openai.ChatCompletionResponse{}
 			time.Sleep(sleepTimer * time.Second)
@@ -12352,11 +13085,14 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		if finishReasonAfterStream == "" && totalTokens == 0 && len(contentOutput) > 0 {
 			cnt += 1
 			lastError = fmt.Errorf("stream ended without finish_reason or usage tokens (false EOF, likely Vertex AI mid-stream drop)")
+			reasoningOutput = ""
 			log.Printf("[WARNING][%s] AI_QUERY: Stream false EOF detected (finish_reason empty, total_tokens=0, content_len=%d). Vertex AI likely dropped mid-stream. Retrying (attempt %d/%d)", info.ExecutionId, len(contentOutput), cnt, maxRetries)
 			contentOutput = ""
 			choicesMap = make(map[int]*openai.ChatCompletionChoice)
 			fullResp = openai.ChatCompletionResponse{}
 			totalTokens = 0
+
+
 			time.Sleep(sleepTimer * time.Second)
 			continue
 		}
@@ -12366,14 +13102,17 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 			fullResp.Choices = make([]openai.ChatCompletionChoice, len(choicesMap))
 			for idx, choice := range choicesMap {
 				if idx >= 0 && idx < len(fullResp.Choices) {
-					fullResp.Choices[idx] = *choice
+					if choice != nil {
+						fullResp.Choices[idx] = *choice
+					}
 				}
 			}
 		}
 
+		finishReason := ""
 		if len(fullResp.Choices) > 0 {
 			// Normalize finish_reason: Gemini uses "MAX_TOKENS"/"SAFETY"/"RECITATION", OpenAI uses "length"/"content_filter"
-			finishReason := strings.ToLower(string(fullResp.Choices[0].FinishReason))
+			finishReason = strings.ToLower(string(fullResp.Choices[0].FinishReason))
 			log.Printf("[INFO][%s] AI_QUERY: finish_reason=%q model=%s received_len=%d", info.ExecutionId, finishReason, currentModel, len(contentOutput))
 
 			if finishReason == "length" || finishReason == "max_tokens" {
@@ -12385,6 +13124,15 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 				log.Printf("[ERROR][%s] AI_QUERY: LLM output was blocked by safety/filter (finish_reason=%s, model=%s)", info.ExecutionId, finishReason, currentModel)
 				return "", fmt.Errorf("LLM output was blocked by safety filter (finish_reason=%s)", finishReason)
 			}
+		}
+
+		// Detect false EOF: stream ended "cleanly" but final chunk (finish_reason + usage) never arrived.
+		if finishReason == "" && totalTokens == 0 && len(contentOutput) > 0 {
+			cnt += 1
+			lastError = fmt.Errorf("stream ended without finish_reason or usage tokens (false EOF, likely mid-stream drop)")
+			log.Printf("[WARNING][%s] AI_QUERY: Stream false EOF detected (finish_reason empty, total_tokens=0, content_len=%d). Vertex AI likely dropped mid-stream. Retrying (attempt %d/%d)", info.ExecutionId, len(contentOutput), cnt, maxRetries)
+			time.Sleep(sleepTimer * time.Second)
+			continue
 		}
 
 		break
@@ -14831,7 +15579,10 @@ func HandleWorkflowGenerationResponse(resp http.ResponseWriter, request *http.Re
 		err = SetWorkflow(ctx, *output, output.ID)
 		if err != nil {
 			log.Printf("[ERROR] Failed to save generated workflow to database: %s", err)
-			// Continue anyway - user still gets the workflow and can manually save later
+			// The frontend reloads the workflow from the database, so an unsaved one shows up empty
+			resp.WriteHeader(http.StatusInternalServerError)
+			resp.Write([]byte(`{"success": false, "reason": "Failed to save the generated workflow. Please try again"}`))
+			return
 		}
 	}
 
@@ -16091,34 +16842,559 @@ func buildManualInputList(history []ConversationMessage, newPrompt string) []map
 	return items
 }
 
-func HandleMCPMethodInitialize(request MCPRequest, user User, app WorkflowApp) (MCPInitResponse, error) {
-	if len(app.Name) == 0 || len(app.ID) == 0 {
-		return MCPInitResponse{}, errors.New("app not found")
+func sanitizeMCPIdentifier(raw string, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return fallback
 	}
 
-	foundServerVersion := "0.0.1"
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+			lastUnderscore = false
+		} else {
+			if !lastUnderscore {
+				b.WriteRune('_')
+				lastUnderscore = true
+			}
+		}
+	}
+
+	cleaned := strings.Trim(b.String(), "_-")
+	if len(cleaned) == 0 {
+		return fallback
+	}
+
+	// Ensure identifier starts with a letter or underscore for strict schema validators (e.g. Gemini)
+	first := cleaned[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+		cleaned = "action_" + cleaned
+	}
+
+	if len(cleaned) > 64 {
+		cleaned = strings.TrimRight(cleaned[:64], "_-")
+	}
+	if len(cleaned) == 0 {
+		return fallback
+	}
+
+	return cleaned
+}
+
+func scaleImageBilinear(src image.Image, targetW, targetH int) *image.NRGBA {
+	srcBounds := src.Bounds()
+	srcW := srcBounds.Dx()
+	srcH := srcBounds.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, targetW, targetH))
+	if srcW <= 0 || srcH <= 0 || targetW <= 0 || targetH <= 0 {
+		return dst
+	}
+
+	// Maintain aspect ratio centered within targetW x targetH
+	scale := math.Min(float64(targetW)/float64(srcW), float64(targetH)/float64(srcH))
+	newW := int(math.Round(float64(srcW) * scale))
+	newH := int(math.Round(float64(srcH) * scale))
+	if newW < 1 {
+		newW = 1
+	}
+	if newH < 1 {
+		newH = 1
+	}
+	offsetX := (targetW - newW) / 2
+	offsetY := (targetH - newH) / 2
+
+	srcNRGBA := image.NewNRGBA(image.Rect(0, 0, srcW, srcH))
+	draw.Draw(srcNRGBA, srcNRGBA.Bounds(), src, srcBounds.Min, draw.Src)
+
+	for y := 0; y < newH; y++ {
+		gy := (float64(y)+0.5)*float64(srcH)/float64(newH) - 0.5
+		if gy < 0 {
+			gy = 0
+		}
+		y0 := int(math.Floor(gy))
+		y1 := y0 + 1
+		if y1 >= srcH {
+			y1 = srcH - 1
+		}
+		fy := gy - float64(y0)
+
+		for x := 0; x < newW; x++ {
+			gx := (float64(x)+0.5)*float64(srcW)/float64(newW) - 0.5
+			if gx < 0 {
+				gx = 0
+			}
+			x0 := int(math.Floor(gx))
+			x1 := x0 + 1
+			if x1 >= srcW {
+				x1 = srcW - 1
+			}
+			fx := gx - float64(x0)
+
+			i00 := y0*srcNRGBA.Stride + x0*4
+			i10 := y0*srcNRGBA.Stride + x1*4
+			i01 := y1*srcNRGBA.Stride + x0*4
+			i11 := y1*srcNRGBA.Stride + x1*4
+
+			dstIdx := (y+offsetY)*dst.Stride + (x+offsetX)*4
+			for c := 0; c < 4; c++ {
+				v00 := float64(srcNRGBA.Pix[i00+c])
+				v10 := float64(srcNRGBA.Pix[i10+c])
+				v01 := float64(srcNRGBA.Pix[i01+c])
+				v11 := float64(srcNRGBA.Pix[i11+c])
+
+				val := v00*(1-fx)*(1-fy) + v10*fx*(1-fy) + v01*(1-fx)*fy + v11*fx*fy
+				if val < 0 {
+					val = 0
+				} else if val > 255 {
+					val = 255
+				}
+				dst.Pix[dstIdx+c] = uint8(math.Round(val))
+			}
+		}
+	}
+
+	return dst
+}
+
+func normalizeMCPIcon(raw string) *MCPIcon {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	const targetDim = 64
+	targetSizeStr := fmt.Sprintf("%dx%d", targetDim, targetDim)
+
+	if strings.HasPrefix(strings.ToLower(trimmed), "data:") {
+		commaIdx := strings.Index(trimmed, ",")
+		if commaIdx == -1 {
+			return nil
+		}
+		header := strings.ToLower(trimmed[:commaIdx])
+		payload := strings.TrimSpace(trimmed[commaIdx+1:])
+
+		if strings.Contains(header, "image/svg+xml") {
+			return &MCPIcon{
+				Src:      trimmed,
+				MimeType: "image/svg+xml",
+				Sizes:    []string{"any"},
+			}
+		}
+
+		var rawBytes []byte
+		var err error
+		if strings.Contains(header, ";base64") {
+			rawBytes, err = base64.StdEncoding.DecodeString(payload)
+			if err != nil {
+				rawBytes, err = base64.RawStdEncoding.DecodeString(payload)
+			}
+		} else {
+			unescaped, uErr := url.QueryUnescape(payload)
+			if uErr == nil {
+				rawBytes = []byte(unescaped)
+			} else {
+				rawBytes = []byte(payload)
+			}
+		}
+
+		if err == nil && len(rawBytes) > 0 {
+			if bytes.Contains(bytes.ToLower(rawBytes[:int(math.Min(float64(len(rawBytes)), 256))]), []byte("<svg")) {
+				return &MCPIcon{
+					Src:      "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString(rawBytes),
+					MimeType: "image/svg+xml",
+					Sizes:    []string{"any"},
+				}
+			}
+
+			img, _, decErr := image.Decode(bytes.NewReader(rawBytes))
+			if decErr == nil && img != nil {
+				resized := scaleImageBilinear(img, targetDim, targetDim)
+				var buf bytes.Buffer
+				if encErr := png.Encode(&buf, resized); encErr == nil {
+					return &MCPIcon{
+						Src:      "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()),
+						MimeType: "image/png",
+						Sizes:    []string{targetSizeStr},
+					}
+				}
+			}
+
+			// Fallback if decode failed (e.g. webp) but valid data URI
+			mimeType := "image/png"
+			if strings.Contains(header, "image/webp") {
+				mimeType = "image/webp"
+			} else if strings.Contains(header, "image/jpeg") || strings.Contains(header, "image/jpg") {
+				mimeType = "image/jpeg"
+			}
+			return &MCPIcon{
+				Src:      trimmed,
+				MimeType: mimeType,
+				Sizes:    []string{targetSizeStr},
+			}
+		}
+	}
+
+	if strings.HasPrefix(strings.ToLower(trimmed), "http://") || strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+		lowerURL := strings.ToLower(trimmed)
+		mimeType := "image/png"
+		sizes := []string{targetSizeStr}
+		if strings.HasSuffix(lowerURL, ".svg") {
+			mimeType = "image/svg+xml"
+			sizes = []string{"any"}
+		} else if strings.HasSuffix(lowerURL, ".jpg") || strings.HasSuffix(lowerURL, ".jpeg") {
+			mimeType = "image/jpeg"
+		} else if strings.HasSuffix(lowerURL, ".webp") {
+			mimeType = "image/webp"
+		}
+		return &MCPIcon{
+			Src:      trimmed,
+			MimeType: mimeType,
+			Sizes:    sizes,
+		}
+	}
+
+	// Raw base64 without data: prefix
+	if rawBytes, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(rawBytes) > 0 {
+		if img, _, decErr := image.Decode(bytes.NewReader(rawBytes)); decErr == nil && img != nil {
+			resized := scaleImageBilinear(img, targetDim, targetDim)
+			var buf bytes.Buffer
+			if encErr := png.Encode(&buf, resized); encErr == nil {
+				return &MCPIcon{
+					Src:      "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()),
+					MimeType: "image/png",
+					Sizes:    []string{targetSizeStr},
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func sanitizeMCPDescription(desc string, fallback string) string {
+	parsed := strings.TrimSpace(desc)
+	if strings.HasPrefix(parsed, "Generated by") || len(parsed) == 0 {
+		parsed = strings.TrimSpace(fallback)
+	}
+	if len(parsed) == 0 {
+		parsed = "Execute Shuffle action"
+	}
+	if len(parsed) > 350 {
+		parsed = strings.TrimSpace(parsed[:347]) + "..."
+	}
+	return parsed
+}
+
+func formatMCPToolTitle(action WorkflowAppAction, fallbackName string) string {
+	raw := strings.TrimSpace(action.Label)
+	if len(raw) == 0 {
+		raw = strings.TrimSpace(action.Name)
+	}
+	if len(raw) == 0 {
+		raw = strings.TrimSpace(fallbackName)
+	}
+	raw = strings.ReplaceAll(raw, "_", " ")
+	raw = strings.ReplaceAll(raw, "-", " ")
+	words := strings.Fields(raw)
+	if len(words) == 0 {
+		return "Execute Action"
+	}
+	for i, w := range words {
+		lower := strings.ToLower(w)
+		switch lower {
+		case "id", "ids", "ip", "ips", "url", "urls", "uri", "uris", "api", "ssl", "tls", "dns", "cve", "cves", "ioc", "iocs", "edr", "siem", "soar", "iam", "mfa", "sso", "jwt", "json", "xml", "csv", "html", "http", "https", "ssh", "ftp", "smtp", "imap":
+			words[i] = strings.ToUpper(lower)
+		default:
+			runes := []rune(w)
+			if len(runes) > 0 && runes[0] >= 'a' && runes[0] <= 'z' {
+				runes[0] = runes[0] - 'a' + 'A'
+				words[i] = string(runes)
+			}
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func isCustomMCPAction(action WorkflowAppAction) bool {
+	name := strings.ToLower(strings.TrimSpace(action.Name))
+	label := strings.ToLower(strings.TrimSpace(action.Label))
+	desc := strings.ToLower(strings.TrimSpace(action.Description))
+	if name == "custom_action" || name == "custom action" || label == "custom_action" || label == "custom action" {
+		return true
+	}
+	if desc == "add a custom action for your app" {
+		return true
+	}
+	return false
+}
+
+func inferMCPActionBehavior(action WorkflowAppAction) (readOnly bool, destructive bool, idempotent bool) {
+	tokens := []string{}
+	splitTokens := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if len(s) == 0 {
+			return
+		}
+		var b strings.Builder
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+			} else {
+				b.WriteRune(' ')
+			}
+		}
+		for _, f := range strings.Fields(b.String()) {
+			tokens = append(tokens, f)
+		}
+	}
+
+	splitTokens(action.Name)
+	splitTokens(action.Label)
+	for _, cat := range action.CategoryLabel {
+		splitTokens(cat)
+	}
+
+	if len(tokens) == 0 {
+		return false, false, false
+	}
+
+	destructiveKeywords := map[string]bool{
+		"delete": true, "remove": true, "destroy": true, "purge": true, "wipe": true,
+		"terminate": true, "kill": true, "drop": true, "revoke": true, "ban": true,
+		"block": true, "quarantine": true, "isolate": true, "uninstall": true,
+		"erase": true, "nuke": true, "clear": true,
+	}
+	writeKeywords := map[string]bool{
+		"post": true, "put": true, "patch": true, "create": true, "add": true,
+		"update": true, "edit": true, "modify": true, "set": true, "send": true,
+		"run": true, "execute": true, "trigger": true, "start": true, "stop": true,
+		"restart": true, "reboot": true, "enable": true, "disable": true, "assign": true,
+		"unassign": true, "attach": true, "detach": true, "upload": true, "submit": true,
+		"approve": true, "reject": true, "close": true, "reopen": true, "merge": true,
+		"insert": true, "upsert": true, "write": true, "push": true, "publish": true,
+		"deploy": true, " provision": true, "reset": true, "change": true,
+	}
+	readPrefixes := map[string]bool{
+		"get": true, "list": true, "search": true, "find": true, "fetch": true,
+		"read": true, "describe": true, "show": true, "view": true, "lookup": true,
+		"query": true, "check": true, "verify": true, "validate": true, "inspect": true,
+		"count": true, "head": true, "options": true, "export": true, "download": true,
+		"retrieve": true, "browse": true, "scan": true, "ping": true, "test": true,
+	}
+
+	for _, tok := range tokens {
+		if destructiveKeywords[tok] {
+			return false, true, true
+		}
+	}
+
+	first := tokens[0]
+	if first == "put" || first == "delete" {
+		idempotent = true
+	}
+
+	if writeKeywords[first] {
+		return false, false, idempotent
+	}
+
+	hasReadPrefix := readPrefixes[first]
+	if !hasReadPrefix && len(tokens) > 1 && readPrefixes[tokens[1]] {
+		hasReadPrefix = true
+	}
+
+	if hasReadPrefix {
+		// Ensure later tokens don't explicitly mutate state unless part of a read prefix like "get_list"
+		for i := 1; i < len(tokens); i++ {
+			tok := tokens[i]
+			if tok == "post" || tok == "put" || tok == "patch" || tok == "create" || tok == "update" || tok == "send" || tok == "execute" {
+				return false, false, idempotent
+			}
+		}
+		return true, false, true
+	}
+
+	return false, false, idempotent
+}
+
+func formatMCPActionDescription(action WorkflowAppAction, appLink string, appName string, title string, readOnly bool, destructive bool) string {
+	rawDesc := strings.TrimSpace(action.Description)
+
+	lines := strings.Split(rawDesc, "\n")
+	var endpointURL string
+	var descParts []string
+	for _, line := range lines {
+		trimmedLine := strings.TrimSpace(line)
+		if len(trimmedLine) == 0 {
+			continue
+		}
+		if strings.HasPrefix(trimmedLine, "Generated by") {
+			continue
+		}
+		if (strings.HasPrefix(trimmedLine, "http://") || strings.HasPrefix(trimmedLine, "https://") || strings.HasPrefix(trimmedLine, "/")) && !strings.Contains(trimmedLine, " ") {
+			endpointURL = trimmedLine
+			continue
+		}
+		descParts = append(descParts, trimmedLine)
+	}
+
+	if strings.HasPrefix(endpointURL, "/") && len(strings.TrimSpace(appLink)) > 0 {
+		endpointURL = strings.TrimRight(strings.TrimSpace(appLink), "/") + endpointURL
+	}
+
+	cleanDesc := strings.Join(descParts, " ")
+	// Collapse multiple spaces
+	cleanDesc = strings.Join(strings.Fields(cleanDesc), " ")
+
+	if len(cleanDesc) == 0 {
+		verb := "Execute"
+		if readOnly {
+			verb = "Retrieve"
+		} else if destructive {
+			verb = "Delete or remove via"
+		}
+		if len(strings.TrimSpace(appName)) > 0 {
+			cleanDesc = fmt.Sprintf("%s %s in %s.", verb, title, strings.TrimSpace(appName))
+		} else {
+			cleanDesc = fmt.Sprintf("%s %s.", verb, title)
+		}
+	}
+
+	const maxTotalLen = 350
+	if len(endpointURL) > 0 && !strings.Contains(cleanDesc, endpointURL) {
+		suffix := fmt.Sprintf(" (%s)", endpointURL)
+		maxProseLen := maxTotalLen - len(suffix)
+		if maxProseLen < 60 {
+			maxProseLen = 60
+		}
+		if len(cleanDesc) > maxProseLen {
+			cleanDesc = strings.TrimSpace(cleanDesc[:maxProseLen-3]) + "..."
+		}
+		cleanDesc = strings.TrimRight(cleanDesc, " ") + suffix
+	} else if len(cleanDesc) > maxTotalLen {
+		cleanDesc = strings.TrimSpace(cleanDesc[:maxTotalLen-3]) + "..."
+	}
+
+	return cleanDesc
+}
+
+func mapMCPParameterType(rawType string) string {
+	switch strings.ToLower(strings.TrimSpace(rawType)) {
+	case "integer", "int", "int32", "int64":
+		return "integer"
+	case "number", "float", "float32", "float64", "double":
+		return "number"
+	case "boolean", "bool":
+		return "boolean"
+	case "array", "list":
+		return "array"
+	case "object", "map", "dict", "json":
+		return "object"
+	default:
+		return "string"
+	}
+}
+
+func HandleMCPMethodInitialize(request MCPRequest, user User, app WorkflowApp) (MCPInitResponse, error) {
+	foundServerVersion := "1.0.0"
+	protocolVersion := "2024-11-05"
+	if len(strings.TrimSpace(request.Params.ProtocolVersion)) > 0 {
+		protocolVersion = strings.TrimSpace(request.Params.ProtocolVersion)
+	}
+
+	jsonrpcVersion := request.Jsonrpc
+	if len(jsonrpcVersion) == 0 {
+		jsonrpcVersion = "2.0"
+	}
+
+	reqID := request.ID
+	if reqID == nil {
+		reqID = 0
+	}
+
+	serverName := "shuffle"
+	if len(strings.TrimSpace(app.Name)) > 0 {
+		serverName = sanitizeMCPIdentifier("shuffle_"+strings.ToLower(app.Name), "shuffle")
+	}
+
+	var serverIcons []MCPIcon
+	iconSrc := strings.TrimSpace(app.LargeImage)
+	if len(iconSrc) == 0 && len(app.Actions) > 0 {
+		iconSrc = strings.TrimSpace(app.Actions[0].LargeImage)
+	}
+	if len(iconSrc) == 0 {
+		iconSrc = strings.TrimSpace(app.SmallImage)
+	}
+	if parsedIcon := normalizeMCPIcon(iconSrc); parsedIcon != nil {
+		serverIcons = []MCPIcon{*parsedIcon}
+	}
+
 	tools := MCPInitResponse{
-		Jsonrpc: request.Jsonrpc,
-		ID:      request.ID,
+		Jsonrpc: jsonrpcVersion,
+		ID:      reqID,
 		Result: MCPToolResult{
-			ProtocolVersion: "2024-11-05",
+			ProtocolVersion: protocolVersion,
 			Tools:           []MCPTool{},
-			Capabilities:    MCPCapabilities{},
+			Capabilities: MCPCapabilities{
+				Tools: MCPCapabilitiesTools{
+					ListChanged: false,
+				},
+			},
 			ServerInfo: MCPServerInfo{
-				Name:    "shuffle",
+				Name:    serverName,
 				Version: foundServerVersion,
+				Icons:   serverIcons,
 			},
 		},
 	}
 
+	seenToolNames := map[string]int{}
+	maxTools := 64
+
 	for cnt, action := range app.Actions {
+		if isCustomMCPAction(action) {
+			continue
+		}
+
+		rawName := strings.TrimSpace(action.Name)
+		if len(rawName) == 0 {
+			rawName = strings.TrimSpace(action.Label)
+		}
+		baseToolName := sanitizeMCPIdentifier(strings.ToLower(rawName), fmt.Sprintf("action_%d", cnt+1))
+		if baseToolName == "custom_action" {
+			continue
+		}
+		toolName := baseToolName
+		if count, exists := seenToolNames[baseToolName]; exists {
+			suffix := fmt.Sprintf("_%d", count+1)
+			if len(baseToolName)+len(suffix) > 64 {
+				toolName = strings.TrimRight(baseToolName[:64-len(suffix)], "_-") + suffix
+			} else {
+				toolName = baseToolName + suffix
+			}
+		}
+		seenToolNames[baseToolName]++
+
+		toolTitle := formatMCPToolTitle(action, toolName)
+		readOnly, destructive, idempotent := inferMCPActionBehavior(action)
+		openWorld := true
+		toolDesc := formatMCPActionDescription(action, app.Link, app.Name, toolTitle, readOnly, destructive)
+
 		tool := MCPTool{
-			Name:        action.Name,
-			Description: action.Description,
+			Name:        toolName,
+			Title:       toolTitle,
+			Description: toolDesc,
 			InputSchema: MCPToolInputSchema{
 				Type:       "object",
-				Required:   []string{},
 				Properties: map[string]MCPProperty{},
+			},
+			Annotations: &MCPToolAnnotations{
+				Title:           toolTitle,
+				ReadOnlyHint:    &readOnly,
+				DestructiveHint: &destructive,
+				IdempotentHint:  &idempotent,
+				OpenWorldHint:   &openWorld,
 			},
 		}
 
@@ -16126,64 +17402,106 @@ func HandleMCPMethodInitialize(request MCPRequest, user User, app WorkflowApp) (
 		requiredParams := []string{}
 		for _, param := range action.Parameters {
 			// Skipping config items as they are auth-oriented
-			if param.Configuration {
-				//requiredParams = append(requiredParams, param.Name)
+			if param.Configuration || param.Hidden {
 				continue
 			}
 
-			if ArrayContains(handledName, param.Name) {
+			lowerParamName := strings.ToLower(strings.TrimSpace(param.Name))
+			if lowerParamName == "ssl_verify" || lowerParamName == "to_file" || lowerParamName == "url" || strings.HasPrefix(lowerParamName, "apikey") || strings.HasPrefix(lowerParamName, "username_") || strings.HasPrefix(lowerParamName, "password_") {
 				continue
 			}
 
-			handledName = append(handledName, param.Name)
+			paramName := sanitizeMCPIdentifier(param.Name, "")
+			if len(paramName) == 0 || ArrayContains(handledName, paramName) {
+				continue
+			}
+
+			handledName = append(handledName, paramName)
 
 			if param.Required {
-				requiredParams = append(requiredParams, param.Name)
+				requiredParams = append(requiredParams, paramName)
 			}
 
-			parsedDescription := param.Description
-			if strings.Contains(parsedDescription, "Generated by") {
-				parsedDescription = ""
+			paramFallbackDesc := fmt.Sprintf("Parameter %s", param.Name)
+			parsedDescription := sanitizeMCPDescription(param.Description, paramFallbackDesc)
+			if len(strings.TrimSpace(param.Example)) > 0 && !strings.Contains(parsedDescription, param.Example) && len(param.Example) <= 120 {
+				parsedDescription = fmt.Sprintf("%s (e.g. %s)", strings.TrimRight(parsedDescription, "."), strings.TrimSpace(param.Example))
 			}
 
-			tool.InputSchema.Properties[param.Name] = MCPProperty{
-				Type:        "string",
+			prop := MCPProperty{
+				Type:        mapMCPParameterType(param.Schema.Type),
 				Description: parsedDescription,
 			}
-		}
-
-		if len(tool.InputSchema.Properties) == 0 {
-			continue
-		}
-
-		// Make all required
-		if len(tool.InputSchema.Required) == 0 {
-			for _, param := range action.Parameters {
-				if param.Configuration {
-					continue
+			if len(param.Options) > 0 {
+				cleanOpts := []string{}
+				for _, opt := range param.Options {
+					if trimmedOpt := strings.TrimSpace(opt); len(trimmedOpt) > 0 {
+						cleanOpts = append(cleanOpts, trimmedOpt)
+					}
 				}
-
-				if ArrayContains(requiredParams, param.Name) {
-					continue
+				if len(cleanOpts) > 0 {
+					prop.Enum = cleanOpts
 				}
-
-				requiredParams = append(requiredParams, param.Name)
 			}
+
+			tool.InputSchema.Properties[paramName] = prop
 		}
 
-		if len(requiredParams) == 0 {
-			log.Printf("[WARNING] No required parameters found for tool %s. Defaulting to all non-configuration parameters as required.", tool.Name)
-			continue
+		if len(requiredParams) > 0 {
+			tool.InputSchema.Required = requiredParams
 		}
 
-		//tool.Capabilities.Tools.List = true
-		//tool.Capabilities.Tools.Call = true
-		tool.InputSchema.Required = requiredParams
 		tools.Result.Tools = append(tools.Result.Tools, tool)
 
-		if cnt > 10 {
+		if len(tools.Result.Tools) >= maxTools {
 			break
 		}
+	}
+
+	// Ensure at least one valid tool is always returned so discovery succeeds for /api/v1/mcp,
+	// agent skills (/api/v1/mcp/{skill}), or apps without explicit actions.
+	if len(tools.Result.Tools) == 0 {
+		fallbackToolName := "run_shuffle_agent"
+		fallbackToolTitle := "Run Shuffle Agent"
+		fallbackToolDesc := "Execute a task, workflow, or app action using the Shuffle AI Agent."
+		if len(strings.TrimSpace(request.Params.Template)) > 0 {
+			skill := strings.TrimSpace(request.Params.Template)
+			fallbackToolName = sanitizeMCPIdentifier("run_"+strings.ToLower(skill), "run_shuffle_agent")
+			fallbackToolTitle = formatMCPToolTitle(WorkflowAppAction{Name: fallbackToolName}, fallbackToolName)
+			fallbackToolDesc = sanitizeMCPDescription("", fmt.Sprintf("Run Shuffle agent skill '%s' with the provided instructions or input text.", skill))
+		} else if len(strings.TrimSpace(app.Name)) > 0 {
+			fallbackToolName = sanitizeMCPIdentifier("run_"+strings.ToLower(app.Name), "run_shuffle_app")
+			fallbackToolTitle = formatMCPToolTitle(WorkflowAppAction{Name: "Run " + app.Name}, fallbackToolName)
+			fallbackToolDesc = sanitizeMCPDescription(app.Description, fmt.Sprintf("Execute an action or query in %s via Shuffle.", app.Name))
+		}
+
+		readOnly := false
+		destructive := false
+		idempotent := false
+		openWorld := true
+
+		tools.Result.Tools = append(tools.Result.Tools, MCPTool{
+			Name:        fallbackToolName,
+			Title:       fallbackToolTitle,
+			Description: fallbackToolDesc,
+			InputSchema: MCPToolInputSchema{
+				Type: "object",
+				Properties: map[string]MCPProperty{
+					"text": {
+						Type:        "string",
+						Description: "The instruction, query, or parameters to execute.",
+					},
+				},
+				Required: []string{"text"},
+			},
+			Annotations: &MCPToolAnnotations{
+				Title:           fallbackToolTitle,
+				ReadOnlyHint:    &readOnly,
+				DestructiveHint: &destructive,
+				IdempotentHint:  &idempotent,
+				OpenWorldHint:   &openWorld,
+			},
+		})
 	}
 
 	return tools, nil
@@ -16657,6 +17975,12 @@ func GetOrgAiCredentials(ctx context.Context, callInfo AiCallInfo) (string, stri
 					curModel = field.Value
 				}
 			}
+		}
+
+		// Never allow a Shuffle token (shfl_...) to be used as an OpenAI API key
+		if strings.HasPrefix(strings.TrimSpace(curApiKey), "shfl_") && (len(curUrl) == 0 || strings.Contains(strings.ToLower(curUrl), "api.openai.com")) {
+			log.Printf("[WARNING] Ignoring OpenAI app auth for org %s because api_key is a Shuffle token (shfl_...)", orgId)
+			continue
 		}
 
 		// Custom URL must only be used when paired with an API key
