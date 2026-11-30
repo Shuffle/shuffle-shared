@@ -844,5 +844,5 @@ func HandleApplyNotificationFix(resp http.ResponseWriter, request *http.Request)
 		log.Printf("[DEBUG] Streaming %d op(s) for workflow %s after AI fix", len(streamOps), workflow.ID)
 	}
 
-	go streamWorkflowOperations(context.Background(), streamRequest, workflow.ID, streamOps)
+	go streamWorkflowOperations(context.Background(), streamRequest, workflow.ID, streamOps, true)
 }
