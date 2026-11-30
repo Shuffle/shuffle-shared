@@ -5329,6 +5329,11 @@ type AgentDecisionRunDetails struct {
 	DebugUrl       string   `json:"debug_url,omitempty" datastore:"debug_url"`
 	CategoryLabels []string `json:"category_labels,omitempty" datastore:"category_labels"`
 	ActionName     string   `json:"action_name,omitempty" datastore:"action_name"`
+
+	// Builder approvals: set by the backend when it holds a step, never by the model.
+	// Approving a held step approves this scope for the rest of the chat.
+	ApprovalScope  string `json:"approval_scope,omitempty" datastore:"approval_scope"`
+	ApprovalCovers string `json:"approval_covers,omitempty" datastore:"approval_covers"`
 }
 
 // Each decision

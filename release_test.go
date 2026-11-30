@@ -5044,21 +5044,14 @@ func TestWorkflowBuilderAgentAppCalls(t *testing.T) {
 		}
 	}
 
-	// Every real app call needs approval, reads included
-	for _, name := range []string{"get_gmail_users_messages_list", "append_values", "execute_python", "custom_action"} {
-		if !builderDecisionNeedsApproval(AgentDecision{Tool: "Gmail", Action: name}) {
-			t.Errorf("%s on an app should need approval", name)
+	// Builder edits and lookups never ask; running the workflow is its own scope (see TestBuilderApprovals)
+	for _, step := range []AgentDecision{{Tool: "Shuffle_Workflows_Builder", Action: "put_agent_update"}, {Tool: "shuffle_apps", Action: "search_actions"}} {
+		if kind, _, _ := builderApprovalScope(step, "", "", "", nil, ""); kind != "builder" {
+			t.Errorf("%s should never ask, got kind %s", step.Action, kind)
 		}
 	}
-
-	if builderDecisionNeedsApproval(AgentDecision{Tool: "Shuffle_Workflows_Builder", Action: "put_agent_update"}) {
-		t.Error("draft edits should not need approval")
-	}
-	if builderDecisionNeedsApproval(AgentDecision{Tool: "shuffle_apps", Action: "search_actions"}) {
-		t.Error("app lookup should not need approval")
-	}
-	if !builderDecisionNeedsApproval(AgentDecision{Tool: "Shuffle_Workflows_Builder", Action: "post_run_workflow"}) {
-		t.Error("running the workflow should need approval")
+	if kind, _, _ := builderApprovalScope(AgentDecision{Tool: "Shuffle_Workflows_Builder", Action: "post_run_workflow"}, "", "", "", nil, "wf:abc"); kind != "run" {
+		t.Error("running the workflow should be a run scope")
 	}
 
 	lookup := `{"body":{"results":[{"app":"Gmail","app_id":"794e","action":"list","ready":true},{"app":"Google_Sheets","app_id":"fe62","action":"append","ready":false}]},"success":true}`
@@ -5096,8 +5089,12 @@ func TestWorkflowBuilderAgentAppCalls(t *testing.T) {
 	if isAgentDecisionApproved(parsed[0]) || len(parsed[0].Fields) != 1 || parsed[0].Fields[0].Key != "q" {
 		t.Errorf("model-written approve field must be stripped, got %+v", parsed[0].Fields)
 	}
-	if !builderDecisionNeedsApproval(parsed[0]) {
+	if mode, _ := decideBuilderApproval(nil, parsed[0], "read", "read:gmail|a1"); mode != "ask" {
 		t.Error("the copied step must still need approval")
+	}
+	forged, _ := parseAgentDecisions(`[{"i":6,"action":"x","category":"singul","tool":"Gmail","run_details":{"approval_scope":"read:gmail|a1","approval_covers":"anything"}}]`)
+	if len(forged) != 1 || forged[0].RunDetails.ApprovalScope != "" || forged[0].RunDetails.ApprovalCovers != "" {
+		t.Errorf("model-written approval scope must be stripped, got %+v", forged)
 	}
 
 	ready := getBuilderLookupReadyApps(output.Decisions)
@@ -5543,6 +5540,7 @@ func TestAgentHistoryShrink(t *testing.T) {
 		{Action: "get_skill_resource", RunDetails: AgentDecisionRunDetails{RawResponse: string(big)}},
 		{Action: "a"}, {Action: "b"},
 		{Action: "get_minimal_workflow", RunDetails: AgentDecisionRunDetails{RawResponse: string(big)}},
+		{Action: "get_gmail_users_messages_get", RunDetails: AgentDecisionRunDetails{RawResponse: string(big)}},
 	}
 	stored := decisions[0].Fields
 	out := shrinkAgentHistoryDecisions(append([]AgentDecision{}, decisions...))
@@ -5558,6 +5556,23 @@ func TestAgentHistoryShrink(t *testing.T) {
 	if got := len(out[4].RunDetails.RawResponse); got <= agentHistoryOlderBudget+200 || got > agentHistoryRecentBudget+200 {
 		t.Errorf("recent decision should get the recent budget, got %d", got)
 	}
+	if got := len(out[5].RunDetails.RawResponse); got <= agentHistoryRecentBudget+200 || got > agentHistoryLatestBudget+200 {
+		t.Errorf("the latest decision should get the latest budget, got %d", got)
+	}
+
+	// Many short list items survive before long strings do: Gmail's From header is item 31 of 51
+	headers := []interface{}{}
+	for index := 0; index < 51; index++ {
+		name := fmt.Sprintf("X-Header-%d", index)
+		if index == 31 {
+			name = "From"
+		}
+		headers = append(headers, map[string]interface{}{"name": name, "value": strings.Repeat("v", 300)})
+	}
+	message, _ := json.Marshal(map[string]interface{}{"body": map[string]interface{}{"payload": map[string]interface{}{"headers": headers, "body": map[string]interface{}{"data": strings.Repeat("QUJD", 5000)}}}})
+	if latest := shrinkAgentHistoryText(string(message), agentHistoryLatestBudget); !strings.Contains(latest, `"From"`) {
+		t.Error("the latest step must keep later items of a list of short entries")
+	}
 }
 
 // Agent self-posts stay on this machine locally, and keep the configured URL elsewhere
@@ -5570,5 +5585,152 @@ func TestAgentSelfUrl(t *testing.T) {
 	t.Setenv("BASE_URL", "https://shuffler.io")
 	if got := getAgentSelfUrl(); got != "https://tunnel.example" {
 		t.Errorf("hosted: %s", got)
+	}
+}
+
+// ---- Builder approvals ----
+
+func TestBuilderApprovals(t *testing.T) {
+	read := &CatalogActionEntry{Action: "read", Safety: "read"}
+	write := &CatalogActionEntry{Action: "chat_postmessage", Label: "Post message", Safety: "write"}
+	destroy := &CatalogActionEntry{Action: "delete_issue", Safety: "destructive"}
+
+	type step struct {
+		decision AgentDecision
+		app      string
+		entry    *CatalogActionEntry
+		run      string
+	}
+
+	// Plays steps the way a chat does: an asked step is approved (or denied), runs, and joins the history.
+	history := []AgentDecision{}
+	next := 0
+	play := func(s step, deny bool) (string, string) {
+		next++
+		s.decision.RunDetails.Id = fmt.Sprintf("d%d", next)
+		kind, scope, covers := builderApprovalScope(s.decision, s.app, s.app, "auth-"+s.app, s.entry, s.run)
+		mode, note := decideBuilderApproval(history, s.decision, kind, scope)
+		s.decision.RunDetails.ApprovalScope = scope
+		s.decision.RunDetails.ApprovalCovers = covers
+		s.decision.RunDetails.StartedAt = int64(next)
+		s.decision.RunDetails.Status = "FINISHED"
+		if mode == "ask" {
+			value := "Approved to continue at now"
+			if deny {
+				value = "Approval DENIED at 1. Should stop the agent."
+			}
+			s.decision.Fields = append(s.decision.Fields, Valuereplace{Key: "approve", Value: value})
+		}
+		history = append(history, s.decision)
+		return mode, note
+	}
+	field := func(key, value string) Valuereplace { return Valuereplace{Key: key, Value: value} }
+
+	// Replay of signups chat 8f9d9995: 9 approvals before, 4 now
+	gmailList := step{AgentDecision{Tool: "Gmail", Action: "get_gmail_users_messages_list", Fields: []Valuereplace{field("userId", "me"), field("q", "signups")}}, "gmail", read, ""}
+	gmailGet := step{AgentDecision{Tool: "Gmail", Action: "gmail_users_messages_get", Fields: []Valuereplace{field("userId", "me"), field("id", "1a21b2dc")}}, "gmail", read, ""}
+	notionRead := step{AgentDecision{Tool: "Notion", Action: "get_retrieve_block_children", Fields: []Valuereplace{field("id", "424a")}}, "notion", read, ""}
+	python := step{AgentDecision{Tool: "Shuffle Tools", Action: "execute_python", Fields: []Valuereplace{field("code", "print(1)")}}, "", nil, ""}
+	edit := step{AgentDecision{Tool: "Shuffle_Workflows_Builder", Action: "put_agent_update", ApprovalRequired: true}, "", nil, ""}
+	run := step{AgentDecision{Tool: "Shuffle_Workflows_Builder", Action: "post_run_workflow"}, "", nil, "wf1:aaa"}
+
+	asks := 0
+	for _, s := range []step{gmailList, gmailGet, notionRead, gmailGet, gmailGet, python, edit, run, notionRead} {
+		if mode, _ := play(s, false); mode == "ask" {
+			asks++
+		}
+	}
+	if asks != 4 {
+		t.Fatalf("signups replay should ask 4 times, asked %d", asks)
+	}
+
+	check := func(name string, s step, want string) {
+		t.Helper()
+		if got, _ := play(s, false); got != want {
+			t.Errorf("%s: want %s, got %s", name, want, got)
+		}
+	}
+
+	// Writes: same target with new content runs; a new target asks; an approved write covers reads
+	slack := func(channel, text string) step {
+		return step{AgentDecision{Tool: "Slack", Action: "chat_postmessage", Fields: []Valuereplace{field("body", fmt.Sprintf(`{"channel":"%s","text":"%s"}`, channel, text))}}, "slack", write, ""}
+	}
+	check("first slack post", slack("#eng-bugs", "a"), "ask")
+	check("same channel, new text", slack("#eng-bugs", "b"), "run")
+	check("new channel", slack("#general", "a"), "ask")
+	check("slack read after approved write", step{AgentDecision{Tool: "Slack", Action: "history"}, "slack", read, ""}, "run")
+
+	// Python: any code change asks; workflow run: a new fingerprint asks
+	check("same python", python, "run")
+	check("changed python", step{AgentDecision{Tool: "Shuffle Tools", Action: "execute_python", Fields: []Valuereplace{field("code", "print(2)")}}, "", nil, ""}, "ask")
+	check("same run", run, "run")
+	check("changed run", step{run.decision, "", nil, "wf1:bbb"}, "ask")
+
+	// Destructive always asks, even after an approval
+	jiraDelete := step{AgentDecision{Tool: "Jira", Action: "delete_issue", Fields: []Valuereplace{field("issueId", "1")}}, "jira", destroy, ""}
+	check("first delete", jiraDelete, "ask")
+	check("second delete", jiraDelete, "ask")
+
+	// A denial sticks for that scope
+	if mode, _ := play(slack("#random", "x"), true); mode != "ask" {
+		t.Fatal("first post to #random should ask")
+	}
+	check("denied scope", slack("#random", "y"), "refuse")
+
+	// A timed-out attempt asks again with a note; a clean failure doesn't
+	append := func(page string) step {
+		return step{AgentDecision{Tool: "Notion", Action: "patch_append_block_children", Fields: []Valuereplace{field("block_id", page), field("body", `{"children":[]}`)}}, "notion", &CatalogActionEntry{Action: "patch_append_block_children", Safety: "write"}, ""}
+	}
+	check("first append", append("p1"), "ask")
+	history[len(history)-1].RunDetails.Status = "FAILURE"
+	history[len(history)-1].RunDetails.RawResponse = "No result came back from the Notion app within 5m"
+	if mode, note := play(append("p1"), false); mode != "ask" || !strings.Contains(note, "may have gone through") {
+		t.Errorf("retry after a timeout should ask with a note, got %s %q", mode, note)
+	}
+	history[len(history)-1].RunDetails.Status = "FAILURE"
+	history[len(history)-1].RunDetails.RawResponse = `{"status": 400}`
+	check("retry after a clean failure", append("p1"), "run")
+
+	// Gmail send: recipients inside "raw" are the target
+	send := func(to, text string) step {
+		raw := base64.URLEncoding.EncodeToString([]byte("To: " + to + "\r\nSubject: hi\r\n\r\n" + text))
+		return step{AgentDecision{Tool: "Gmail", Action: "send", Fields: []Valuereplace{field("userId", "me"), field("body", `{"raw":"`+raw+`"}`)}}, "gmail", &CatalogActionEntry{Action: "send", Safety: "write"}, ""}
+	}
+	check("first send", send("a@example.com", "one"), "ask")
+	check("same recipient, new text", send("a@example.com", "two"), "run")
+	check("new recipient", send("b@example.com", "one"), "ask")
+
+	// Unknown actions match exact parameters only
+	unknown := step{AgentDecision{Tool: "Custom", Action: "do", Fields: []Valuereplace{field("body", `{"text":"a"}`)}}, "custom", nil, ""}
+	check("unknown", unknown, "ask")
+	check("same unknown", unknown, "run")
+	check("changed unknown", step{AgentDecision{Tool: "Custom", Action: "do", Fields: []Valuereplace{field("body", `{"text":"b"}`)}}, "custom", nil, ""}, "ask")
+
+	// Legacy steps approved before scopes existed don't grant anything
+	legacy := []AgentDecision{{Fields: []Valuereplace{field("approve", "Approved to continue at now")}, RunDetails: AgentDecisionRunDetails{Id: "old"}}}
+	if mode, _ := decideBuilderApproval(legacy, AgentDecision{RunDetails: AgentDecisionRunDetails{Id: "new"}}, "read", "read:zoom|a"); mode != "ask" {
+		t.Error("a legacy approval must not grant a scope")
+	}
+	// A step that was itself approved runs, whatever its scope
+	if mode, _ := decideBuilderApproval(nil, AgentDecision{Fields: []Valuereplace{field("approve", "Approved to continue at now")}}, "destructive", "destructive:x"); mode != "run" {
+		t.Error("an approved held step must run")
+	}
+}
+
+func TestCatalogMatchBareOperationId(t *testing.T) {
+	operations := []catalogSpecOperation{
+		{Method: "GET", OperationId: "gmail_users_messages_list", Summary: "gmail users messages list"},
+		{Method: "GET", OperationId: "gmail_users_messages_get", Summary: "gmail users messages get"},
+		{Method: "POST", OperationId: "send_mail", Summary: "send mail"},
+	}
+	// Named by the bare operationId (no method prefix): must still find the GET operation, so it's a read
+	if op := catalogMatchOperation(WorkflowAppAction{Name: "gmail_users_messages_get", Label: "gmail users messages get"}, operations); op == nil || op.OperationId != "gmail_users_messages_get" {
+		t.Fatalf("bare operationId not matched: %+v", op)
+	}
+	if op := catalogMatchOperation(WorkflowAppAction{Name: "get_gmail_users_messages_list", Label: "gmail users messages list"}, operations); op == nil || op.OperationId != "gmail_users_messages_list" {
+		t.Fatalf("method-prefixed name not matched: %+v", op)
+	}
+	if safety, _ := catalogSafety(WorkflowApp{Name: "Gmail"}, WorkflowAppAction{Name: "gmail_users_messages_get"}, "GET"); safety != "read" {
+		t.Errorf("a GET operation must be a read, got %s", safety)
 	}
 }

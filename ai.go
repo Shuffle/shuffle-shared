@@ -1887,6 +1887,8 @@ func stripModelApprovals(decisions []AgentDecision) []AgentDecision {
 			}
 		}
 		decisions[i].Fields = fields
+		decisions[i].RunDetails.ApprovalScope = ""
+		decisions[i].RunDetails.ApprovalCovers = ""
 	}
 	return decisions
 }
@@ -7792,6 +7794,7 @@ func findExplicitTotal(v interface{}, depth int) (interface{}, bool) {
 // ponytail: fixed budgets by age, tune agentHistoryRecent* if the model needs more of old results
 const (
 	agentHistoryRecentSteps  = 3
+	agentHistoryLatestBudget = 16000 // the step the agent is reading now
 	agentHistoryRecentBudget = 6000
 	agentHistoryOlderBudget  = 1200
 	agentHistoryFieldBudget  = 2000
@@ -7807,7 +7810,9 @@ func shrinkAgentHistoryDecisions(decisions []AgentDecision) []AgentDecision {
 		}
 
 		budget := agentHistoryOlderBudget
-		if recent {
+		if index == len(decisions)-1 {
+			budget = agentHistoryLatestBudget
+		} else if recent {
 			budget = agentHistoryRecentBudget
 		}
 		decision.RunDetails.RawResponse = shrinkAgentHistoryText(decision.RunDetails.RawResponse, budget)
@@ -7833,8 +7838,9 @@ func shrinkAgentHistoryText(text string, budget int) string {
 
 	shrunk := text
 	if parsed, err := parseDeepJSON([]byte(text)); err == nil {
-		// Halve the kept detail until it fits, so small results keep the most
-		for _, limits := range [][2]int{{400, 10}, {200, 5}, {100, 3}, {60, 2}} {
+		// Cut long strings before list items: a list of short entries (e.g. Gmail's ~50 headers) is cheap
+		// and its later items are often the ones needed, while long strings (base64, signatures) are not
+		for _, limits := range [][2]int{{400, 50}, {200, 50}, {100, 50}, {60, 50}, {60, 20}, {60, 10}, {60, 5}, {40, 3}} {
 			marshalled, err := json.Marshal(shrinkAgentHistoryValue(parsed, limits[0], limits[1], 0))
 			if err != nil {
 				break
@@ -7850,7 +7856,7 @@ func shrinkAgentHistoryText(text string, budget int) string {
 		shrunk = string([]rune(shrunk)[:budget])
 	}
 
-	return fmt.Sprintf("%s [shortened for history: %d of %d characters. Run the action again if you need the rest]", shrunk, len(shrunk), len(text))
+	return fmt.Sprintf("%s [shortened for history: %d of %d characters. A repeat call shows the same; for more, call it with narrower parameters]", shrunk, len(shrunk), len(text))
 }
 
 func shrinkAgentHistoryValue(value interface{}, maxString, maxItems, depth int) interface{} {
@@ -8406,21 +8412,337 @@ You MUST use this exact workflow_id in every single put_agent_update operation. 
 
 // ---- Workflow builder: app calls with the user's auth + approval for writes ----
 
-// In builder runs the agent may call real apps (with the user's saved auth) to look at data and test nodes.
-// Every such call, reads included, waits for the user's approval. Builder edits only touch the draft;
-// running the workflow touches its apps, so it needs approval too.
-func builderDecisionNeedsApproval(decision AgentDecision) bool {
-	tool := strings.ToLower(decision.Tool)
-	normalizedTool := normalizeAgentToolName(decision.Tool)
+// ---- Builder approvals ----
+// In builder runs the agent calls real apps with the user's saved auth to look at data and test nodes.
+// Approving a held step approves its scope for the rest of the chat, so repeats and retries of the same
+// thing don't ask again:
+//   builder edits and lookups: never ask (they only touch the draft)
+//   read:        app + account        (first read of an app asks; an approved write to it covers reads too)
+//   write:       app + account + action + target fields (content may change)
+//   destructive: never reused, asks every time
+//   code:        exact Python code
+//   http:        method + URL
+//   run:         workflow + fingerprint of its nodes that change data
+//   exact:       unknown action, exact parameters
+// A denied scope is refused for the rest of the chat. A scope whose last attempt timed out asks again.
 
-	isBuilderTool := len(normalizedTool) == 0 ||
+type builderApproval struct {
+	Mode   string // "run", "ask" or "refuse"
+	Scope  string
+	Covers string
+}
+
+func isBuilderAppTool(tool string) bool {
+	lowerTool := strings.ToLower(tool)
+	normalizedTool := normalizeAgentToolName(tool)
+	return len(normalizedTool) == 0 ||
 		normalizedTool == "shuffle workflows builder" || normalizedTool == "shuffle apps" || normalizedTool == "shuffles app management" ||
-		strings.Contains(tool, "de4ef2287bd41b9d5563e39989643ee6") || strings.Contains(tool, "7db43ccd25261967b095cfbd467a75cc") || strings.Contains(tool, "9f05339c05f9aaca4eeb35e6f13e41e6")
-	if isBuilderTool {
-		return strings.Contains(strings.ToLower(decision.Action), "run_workflow")
+		strings.Contains(lowerTool, "de4ef2287bd41b9d5563e39989643ee6") || strings.Contains(lowerTool, "7db43ccd25261967b095cfbd467a75cc") || strings.Contains(lowerTool, "9f05339c05f9aaca4eeb35e6f13e41e6")
+}
+
+func isAgentDecisionDenied(decision AgentDecision) bool {
+	for _, field := range decision.Fields {
+		if field.Key == "approve" && strings.HasPrefix(field.Value, "Approval DENIED") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPythonApprovalStep(tool, action string) bool {
+	return normalizeAgentToolName(tool) == "shuffle tools" && strings.EqualFold(strings.TrimSpace(action), "execute_python")
+}
+
+// Body fields that name where a write goes. Any key ending in "id" or "ids" counts too.
+var approvalTargetKeys = map[string]bool{
+	"channel": true, "to": true, "cc": true, "bcc": true, "recipient": true, "recipients": true, "email": true,
+	"page": true, "parent": true, "project": true, "repo": true, "repository": true, "owner": true, "database": true,
+	"table": true, "url": true, "workspace": true, "board": true, "folder": true, "calendar": true, "thread_ts": true,
+}
+
+var rawEmailRecipientPattern = regexp.MustCompile(`(?im)^(to|cc|bcc):[ \t]*(.+)$`)
+
+// Recipients of a base64 RFC 822 message (Gmail's "raw"). Undecodable: the whole message is the target.
+func rawEmailRecipients(raw string) []string {
+	decoded, err := base64.URLEncoding.DecodeString(raw)
+	if err != nil {
+		decoded, err = base64.RawURLEncoding.DecodeString(raw)
+	}
+	if err != nil {
+		decoded, err = base64.StdEncoding.DecodeString(raw)
+	}
+	if err != nil {
+		return []string{"raw=" + shortApprovalHash(raw)}
 	}
 
-	return true
+	targets := []string{}
+	for _, match := range rawEmailRecipientPattern.FindAllStringSubmatch(string(decoded), -1) {
+		targets = append(targets, strings.ToLower(match[1])+"="+strings.ToLower(strings.TrimSpace(match[2])))
+	}
+	if len(targets) == 0 {
+		return []string{"raw=" + shortApprovalHash(raw)}
+	}
+	return targets
+}
+
+// Where a write goes: every non-body param (path and query), plus target-like body fields.
+// ponytail: name heuristic; fix misses in catalogReviewedSafety-style overrides if an app needs it.
+func approvalTargets(fields []Valuereplace) []string {
+	targets := []string{}
+	for _, field := range fields {
+		key := strings.ToLower(strings.TrimSpace(field.Key))
+		if key == "approve" || catalogHiddenParams[key] || len(field.Value) == 0 {
+			continue
+		}
+		if key != "body" {
+			targets = append(targets, key+"="+field.Value)
+			continue
+		}
+
+		body := map[string]interface{}{}
+		if json.Unmarshal([]byte(field.Value), &body) != nil {
+			continue
+		}
+		for bodyKey, value := range body {
+			lowerKey := strings.ToLower(bodyKey)
+			if lowerKey == "raw" {
+				targets = append(targets, rawEmailRecipients(fmt.Sprint(value))...)
+				continue
+			}
+			if !approvalTargetKeys[lowerKey] && !strings.HasSuffix(lowerKey, "id") && !strings.HasSuffix(lowerKey, "ids") {
+				continue
+			}
+			marshalled, _ := json.Marshal(value)
+			targets = append(targets, lowerKey+"="+string(marshalled))
+		}
+	}
+	sort.Strings(targets)
+	return targets
+}
+
+func shortApprovalHash(value string) string {
+	return fmt.Sprintf("%x", sha1.Sum([]byte(value)))[:12]
+}
+
+func approvalFieldValue(fields []Valuereplace, names ...string) string {
+	for _, name := range names {
+		for _, field := range fields {
+			if strings.EqualFold(field.Key, name) && len(field.Value) > 0 {
+				return field.Value
+			}
+		}
+	}
+	return ""
+}
+
+func readableApprovalTargets(targets []string) string {
+	if len(targets) == 0 {
+		return "any target"
+	}
+	shown := []string{}
+	for i, target := range targets {
+		if i == 3 {
+			shown = append(shown, fmt.Sprintf("and %d more", len(targets)-3))
+			break
+		}
+		if len(target) > 80 {
+			target = target[:80] + "..."
+		}
+		shown = append(shown, target)
+	}
+	return strings.Join(shown, ", ")
+}
+
+// The scope of one step and the "Covers:" text the user sees when it is held. kind is one of
+// builder, read, write, destructive, code, http, run, exact.
+func builderApprovalScope(decision AgentDecision, appKey, appName, authId string, entry *CatalogActionEntry, runFingerprint string) (kind, scope, covers string) {
+	if isBuilderAppTool(decision.Tool) {
+		if !strings.Contains(strings.ToLower(decision.Action), "run_workflow") {
+			return "builder", "", ""
+		}
+		return "run", "run:" + runFingerprint, "Running this workflow. It runs again without asking while its steps that change data stay the same."
+	}
+
+	if isPythonApprovalStep(decision.Tool, decision.Action) {
+		return "code", "code:" + shortApprovalHash(approvalFieldValue(decision.Fields, "code")), "Running this Python code. Any change to the code asks again."
+	}
+
+	if normalizeAgentToolName(decision.Tool) == "http" {
+		method := strings.ToUpper(strings.TrimSpace(decision.Action))
+		url := approvalFieldValue(decision.Fields, "url")
+		return "http", "http:" + method + ":" + url, fmt.Sprintf("%s %s for the rest of this chat.", method, url)
+	}
+
+	account := appKey + "|" + authId
+	if entry == nil {
+		allFields, _ := json.Marshal(approvalTargets(decision.Fields))
+		body := approvalFieldValue(decision.Fields, "body")
+		return "exact", "exact:" + account + "|" + strings.ToLower(decision.Action) + "|" + shortApprovalHash(string(allFields)+body), fmt.Sprintf("This exact %s %s call.", appName, decision.Action)
+	}
+
+	label := entry.Label
+	if len(label) == 0 {
+		label = entry.Action
+	}
+
+	switch entry.Safety {
+	case "read":
+		return "read", "read:" + account, fmt.Sprintf("Reading your %s data for the rest of this chat.", appName)
+	case "destructive":
+		return "destructive", "destructive:" + decision.RunDetails.Id, fmt.Sprintf("%s: %s, this one call only. Deleting always asks.", appName, label)
+	}
+
+	targets := approvalTargets(decision.Fields)
+	targetKey, _ := json.Marshal(targets)
+	return "write", "write:" + account + "|" + strings.ToLower(entry.Action) + "|" + shortApprovalHash(string(targetKey)),
+		fmt.Sprintf("%s: %s to %s, for the rest of this chat. Also covers reading %s.", appName, label, readableApprovalTargets(targets), appName)
+}
+
+var approvalTimeoutPattern = regexp.MustCompile(`(?i)no result came back|due to 5 minute timeout|context deadline exceeded|client\.timeout`)
+
+// What to do with a step, from the chat's earlier steps. note is shown before the covers text.
+func decideBuilderApproval(history []AgentDecision, current AgentDecision, kind, scope string) (mode, note string) {
+	if kind == "builder" || isAgentDecisionApproved(current) {
+		return "run", ""
+	}
+	if kind == "destructive" {
+		return "ask", ""
+	}
+
+	// An approved write to an app covers reading it
+	writePrefix := ""
+	if kind == "read" {
+		writePrefix = "write:" + strings.TrimPrefix(scope, "read:") + "|"
+	}
+
+	granted := false
+	var lastAttempt *AgentDecision
+	for i := range history {
+		earlier := history[i]
+		if earlier.RunDetails.Id == current.RunDetails.Id || len(earlier.RunDetails.ApprovalScope) == 0 {
+			continue
+		}
+
+		sameScope := earlier.RunDetails.ApprovalScope == scope
+		if sameScope && isAgentDecisionDenied(earlier) {
+			return "refuse", ""
+		}
+		if (sameScope || (len(writePrefix) > 0 && strings.HasPrefix(earlier.RunDetails.ApprovalScope, writePrefix))) && isAgentDecisionApproved(earlier) {
+			granted = true
+		}
+		if sameScope && earlier.RunDetails.StartedAt > 0 && (lastAttempt == nil || earlier.RunDetails.StartedAt >= lastAttempt.RunDetails.StartedAt) {
+			lastAttempt = &history[i]
+		}
+	}
+
+	if lastAttempt != nil && lastAttempt.RunDetails.Status == "FAILURE" && approvalTimeoutPattern.MatchString(lastAttempt.RunDetails.RawResponse) {
+		return "ask", "The last attempt timed out and may have gone through. Check before approving."
+	}
+	if granted {
+		return "run", ""
+	}
+	return "ask", ""
+}
+
+// Fingerprint of a workflow's nodes that change data: app, action, account and targets (code for Python).
+// Moving nodes, labels and read nodes don't change it.
+func builderRunFingerprint(ctx context.Context, execution WorkflowExecution, decision AgentDecision) string {
+	workflowId := approvalFieldValue(decision.Fields, "workflowId", "workflow_id", "id")
+	if len(workflowId) == 0 {
+		return "unknown:" + decision.RunDetails.Id
+	}
+
+	workflow, err := GetWorkflow(ctx, workflowId)
+	if err != nil {
+		return workflowId + ":unknown:" + decision.RunDetails.Id
+	}
+
+	user := getAgentOrgUser(ctx, execution)
+	parts := []string{}
+	for _, action := range workflow.Actions {
+		params := []Valuereplace{}
+		for _, param := range action.Parameters {
+			params = append(params, Valuereplace{Key: param.Name, Value: param.Value})
+		}
+
+		if isPythonApprovalStep(action.AppName, action.Name) {
+			parts = append(parts, "code:"+shortApprovalHash(approvalFieldValue(params, "code")))
+			continue
+		}
+		if strings.EqualFold(action.AppName, "http") {
+			parts = append(parts, "http:"+strings.ToUpper(action.Name)+":"+approvalFieldValue(params, "url"))
+			continue
+		}
+
+		safety := "write"
+		if app, err := GetApp(ctx, action.AppID, user, false); err == nil {
+			if entry := findCatalogEntry(getAppActionCatalog(ctx, *app), action.Name); entry != nil {
+				safety = entry.Safety
+			}
+		}
+		if safety == "read" {
+			continue
+		}
+		parts = append(parts, strings.Join([]string{safety, strings.ToLower(action.AppName), strings.ToLower(action.Name), action.AuthenticationId, strings.Join(approvalTargets(params), ";")}, "|"))
+	}
+
+	sort.Strings(parts)
+	return workflowId + ":" + shortApprovalHash(strings.Join(parts, "\n"))
+}
+
+// ponytail: the org's first defined auth for the app, as the direct call's (disabled) auth lookup would pick.
+// Two accounts for one app share a scope until the call layer reports which auth it actually used.
+func getAgentAppAuthId(ctx context.Context, orgId string, app WorkflowApp) string {
+	auths, err := GetAllWorkflowAppAuth(ctx, orgId)
+	if err != nil {
+		return ""
+	}
+	found := ""
+	for _, auth := range auths {
+		if auth.App.ID != app.ID && !strings.EqualFold(auth.App.Name, app.Name) {
+			continue
+		}
+		if auth.Defined {
+			return auth.Id
+		}
+		if len(found) == 0 {
+			found = auth.Id
+		}
+	}
+	return found
+}
+
+func evaluateBuilderApproval(ctx context.Context, execution WorkflowExecution, history []AgentDecision, decision AgentDecision) builderApproval {
+	if isAgentDecisionApproved(decision) {
+		return builderApproval{Mode: "run", Scope: decision.RunDetails.ApprovalScope, Covers: decision.RunDetails.ApprovalCovers}
+	}
+
+	appKey, appName, authId := normalizeAgentToolName(decision.Tool), decision.Tool, ""
+	var entry *CatalogActionEntry
+	runFingerprint := ""
+	if isBuilderAppTool(decision.Tool) {
+		if !strings.Contains(strings.ToLower(decision.Action), "run_workflow") {
+			return builderApproval{Mode: "run"}
+		}
+		runFingerprint = builderRunFingerprint(ctx, execution, decision)
+	} else if !isPythonApprovalStep(decision.Tool, decision.Action) && appKey != "http" {
+		if app, found := resolveAgentDecisionApp(ctx, execution, getAgentOrgUser(ctx, execution), decision.Tool); found {
+			appKey, appName = app.ID, app.Name
+			authId = getAgentAppAuthId(ctx, execution.ExecutionOrg, app)
+			entry = findCatalogEntry(getAppActionCatalog(ctx, app), decision.Action)
+		}
+	}
+
+	kind, scope, covers := builderApprovalScope(decision, appKey, appName, authId, entry, runFingerprint)
+	mode, note := decideBuilderApproval(history, decision, kind, scope)
+	if len(note) > 0 {
+		covers = note + " " + covers
+	}
+	return builderApproval{Mode: mode, Scope: scope, Covers: covers}
+}
+
+func builderApprovalRefusal(approval builderApproval) string {
+	return fmt.Sprintf(`{"success": false, "reason": "The user denied this earlier in this chat (%s). Don't run it again, and don't use another tool or action to do the same thing. Ask the user what to do instead, or finish."}`, strings.ReplaceAll(approval.Covers, `"`, `'`))
 }
 
 // The model follows the action list it is shown over the rules text, so the old whole-app summaries
@@ -11565,9 +11887,13 @@ data_filter:
 				}
 			}
 
-			// Builder runs: force approval for app calls that can change data, whatever the model set
-			if (isWorkflowBuilderTemplate(template) || isWorkflowBuilderTemplate(agentOutput.Template)) && decision.Category == "singul" && !decision.ApprovalRequired && builderDecisionNeedsApproval(decision) {
-				decision.ApprovalRequired = true
+			// Builder runs: the backend decides from the step's scope, never the model (see Builder approvals).
+			// A refused step is failed with a reason in RunAgentDecisionAction.
+			if (isWorkflowBuilderTemplate(template) || isWorkflowBuilderTemplate(agentOutput.Template)) && decision.Category == "singul" {
+				approval := evaluateBuilderApproval(ctx, execution, agentOutput.Decisions, decision)
+				decision.ApprovalRequired = approval.Mode == "ask"
+				decision.RunDetails.ApprovalScope = approval.Scope
+				decision.RunDetails.ApprovalCovers = approval.Covers
 			}
 
 			agentOutput.Decisions[decisionIndex] = decision

@@ -39748,6 +39748,13 @@ func catalogMatchOperation(action WorkflowAppAction, operations []catalogSpecOpe
 			return operation
 		}
 	}
+
+	// Older generated apps name actions by the bare operationId, e.g. Gmail's gmail_users_messages_get
+	for i := range operations {
+		if name == catalogKey(operations[i].OperationId) {
+			return &operations[i]
+		}
+	}
 	return nil
 }
 
