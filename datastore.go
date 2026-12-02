@@ -2753,7 +2753,8 @@ func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) 
 	rows := []map[string]interface{}{}
 	cursor := params.Get("cursor")
 	for scanned := 0; scanned < 500; {
-		path := fmt.Sprintf("/api/v2/datastore/category/%s?top=100", url.PathEscape(category))
+		// Ask only for what still fits, so a page never holds matches past the limit that the cursor would skip
+		path := fmt.Sprintf("/api/v2/datastore/category/%s?top=%d", url.PathEscape(category), limit-len(rows))
 		if len(cursor) > 0 {
 			path += "&cursor=" + url.QueryEscape(cursor)
 		}
@@ -2794,11 +2795,7 @@ func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) 
 		return edited(rows[i]) > edited(rows[j])
 	})
 
-	output := map[string]interface{}{"success": true, "kind": kind, "count": len(rows)}
-	if len(rows) > limit {
-		rows = rows[:limit]
-	}
-	output["records"] = rows
+	output := map[string]interface{}{"success": true, "kind": kind, "count": len(rows), "records": rows}
 	if len(cursor) > 0 {
 		output["next_cursor"] = cursor
 		output["next"] = "More records exist: pass next_cursor as cursor to continue."
