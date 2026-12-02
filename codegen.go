@@ -4917,24 +4917,33 @@ func getLocalAppSpec(appId string) (string, bool) {
 }
 
 func getLocalAppSpecActions(appId string) ([]WorkflowAppAction, bool) {
+	app, ok := getLocalAppSpecApp(appId)
+	return app.Actions, ok
+}
+
+// The whole app from a local spec, for apps that aren't stored yet (e.g. a new internal app)
+func getLocalAppSpecApp(appId string) (WorkflowApp, bool) {
 	body, ok := getLocalAppSpec(appId)
 	if !ok {
-		return nil, false
+		return WorkflowApp{}, false
 	}
 
 	swagger, err := openapi3.NewSwaggerLoader().LoadSwaggerFromData([]byte(body))
 	if err != nil {
 		log.Printf("[WARNING] Failed parsing local app spec for %s: %s", appId, err)
-		return nil, false
+		return WorkflowApp{}, false
 	}
 
 	_, app, _, err := GenerateYaml(swagger, appId)
 	if err != nil || len(app.Actions) == 0 {
 		log.Printf("[WARNING] Failed generating actions from local app spec for %s: %v", appId, err)
-		return nil, false
+		return WorkflowApp{}, false
 	}
 
-	return app.Actions, true
+	app.ID = appId
+	app.Generated = true
+	app.Activated = true
+	return app, true
 }
 
 // Read-only version of LoadAppConfigFromMain: nothing is saved or built in this region

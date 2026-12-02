@@ -7973,8 +7973,21 @@ type agentSkill struct {
 	Name        string
 	Description string
 	Templates   []string
+	Apps        []string // apps whose search results point to this skill (frontmatter metadata.apps)
 	Body        string
 	Resources   []string
+}
+
+// The skill to read before using an app, e.g. shuffle_incidents -> incident-handler
+func agentSkillForApp(appName string) string {
+	for _, skill := range loadAgentSkills() {
+		for _, app := range skill.Apps {
+			if normalizeToolName(app) == normalizeToolName(appName) {
+				return skill.Name
+			}
+		}
+	}
+	return ""
 }
 
 var (
@@ -8037,6 +8050,7 @@ func parseAgentSkill(dir string) (agentSkill, error) {
 		Name:        frontmatter.Name,
 		Description: frontmatter.Description,
 		Templates:   strings.Fields(strings.ToLower(frontmatter.Metadata["templates"])),
+		Apps:        strings.Fields(frontmatter.Metadata["apps"]),
 		Body:        strings.TrimSpace(parts[2]),
 	}
 
@@ -8086,7 +8100,12 @@ func readAgentSkillResource(name, resourcePath string) (string, error) {
 		return "", fmt.Errorf("no skill named '%s'", name)
 	}
 
+	// No path: the skill itself, the instructions an agent with this template gets as its system rule
 	resourcePath = strings.TrimPrefix(pathpkg.Clean("/"+strings.TrimSpace(resourcePath)), "/")
+	if len(resourcePath) == 0 || strings.EqualFold(resourcePath, "SKILL.md") {
+		return skill.Body, nil
+	}
+
 	for _, resource := range skill.Resources {
 		if resource == resourcePath {
 			data, err := agentSkillFiles.ReadFile(pathpkg.Join("skills", skill.Name, resource))

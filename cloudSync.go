@@ -2454,21 +2454,45 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		foundEnv = execution.Workflow.Actions[0].Environment
 	}
 
-	action := Action{
-		AppID:            resolvedAppId,
-		AppName:          resolvedAppName,
-		Name:             decision.Action, // overwritten below if schema match found
-		//AuthenticationId: resolvedAuthId,
-		Parameters:       []WorkflowAppActionParameter{},
-		Environment:      foundEnv,
-
-		ExecutionDelay: selectedDelay,
-	}
-
+	action := buildDirectAppAction(ctx, resolvedApp, decision.Action, decision.Fields, foundEnv)
+	action.ExecutionDelay = selectedDelay
 	if selectedDelay > 0 {
 		action.SourceWorkflow = execution.Workflow.ID
 		action.SourceExecution = execution.ExecutionId
 	}
+
+	if len(decision.RunDetails.Id) > 0 {
+		action.Parameters = append(action.Parameters, WorkflowAppActionParameter{
+			Name:  decisionParameterName,
+			Value: decision.RunDetails.Id,
+		})
+	}
+
+	//if debug {
+	//	for _, p := range action.Parameters {
+	//		log.Printf("[DEBUG][%s] DirectAppCall: PARAMS: %s = %s", execution.ExecutionId, p.Name, p.Value)
+	//	}
+	//}
+
+	actionBytes, marshalErr := json.Marshal(action)
+	if marshalErr != nil {
+		return nil, "", resolvedAppName, nil, action.Name, fmt.Errorf("DirectAppCall: failed to marshal action: %s", marshalErr)
+	}
+
+	return sendDirectAppAction(execution, decision, resolvedAppId, resolvedAppName, action, actionBytes, foundEnv, selectedDelay)
+}
+
+// The app action a direct call runs: the schema's parameters with the caller's values on top, the spec's
+// headers resolved for OpenAPI apps, and the flag that skips result polling. Used by agents and MCP.
+func buildDirectAppAction(ctx context.Context, resolvedApp WorkflowApp, actionName string, fields []Valuereplace, environment string) Action {
+	action := Action{
+		AppID:      resolvedApp.ID,
+		AppName:    resolvedApp.Name,
+		Name:       actionName, // overwritten below if schema match found
+		Parameters: []WorkflowAppActionParameter{},
+		Environment: environment,
+	}
+	decision := AgentDecision{Action: actionName, Fields: fields}
 
 	decisionActionLower := strings.ToLower(decision.Action)
 	for _, appAction := range resolvedApp.Actions {
@@ -2574,25 +2598,11 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		Value: "true",
 	})
 
-	if len(decision.RunDetails.Id) > 0 { 
-		action.Parameters = append(action.Parameters, WorkflowAppActionParameter{
-			Name:  decisionParameterName,
-			Value: decision.RunDetails.Id,
-		})
-	}
+	return action
+}
 
-	//if debug { 
-	//	for _, p := range action.Parameters {
-	//		log.Printf("[DEBUG][%s] DirectAppCall: PARAMS: %s = %s", execution.ExecutionId, p.Name, p.Value)
-	//	}
-	//}
-
-	actionBytes, marshalErr := json.Marshal(action)
-	if marshalErr != nil {
-		return nil, "", resolvedAppName, nil, action.Name, fmt.Errorf("DirectAppCall: failed to marshal action: %s", marshalErr)
-	}
-
-
+// Sends an agent's direct app call to /api/v1/apps/{id}/run with the agent run's auth
+func sendDirectAppAction(execution WorkflowExecution, decision AgentDecision, resolvedAppId, resolvedAppName string, action Action, actionBytes []byte, foundEnv string, selectedDelay int64) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
 	baseURL := getBackendBaseUrl()
 
 	toolTimeout := 30
@@ -2676,12 +2686,19 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		return nil, debugUrl, resolvedAppName, nil, action.Name, errors.New(reason)
 	}
 
+	result, err := parseDirectAppResult(respBody, execution.ExecutionOrg, resolvedAppId, action.Name)
+	return result, debugUrl, resolvedAppName, []string{}, action.Name, err
+}
+
+// The app's result from a /api/v1/apps/{id}/run response: the full value when it was stored as a file,
+// with a resource link when the action declares one. Falls back to the raw body.
+func parseDirectAppResult(respBody []byte, orgId, resolvedAppId, actionName string) ([]byte, error) {
 	var singleResult SingleResult
 	if jsonErr := json.Unmarshal(respBody, &singleResult); jsonErr == nil {
 		if strings.Contains(singleResult.Result, "Result too large to handle") {
 			subExec := WorkflowExecution{
 				ExecutionId:  singleResult.ExecutionId,
-				ExecutionOrg: execution.ExecutionOrg,
+				ExecutionOrg: orgId,
 			}
 			dummyRes := ActionResult{
 				Result: singleResult.Result,
@@ -2693,35 +2710,17 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		}
 
 		if len(singleResult.Result) > 0 {
-			status := "SUCCESS"
-			if !singleResult.Success {
-				status = "FAILURE"
-			}
-
-			if status == "SUCCESS" {
-				var innerResult map[string]interface{}
-				if innerErr := json.Unmarshal([]byte(singleResult.Result), &innerResult); innerErr == nil {
-					if innerSuccess, ok := innerResult["success"].(bool); ok && !innerSuccess {
-						status = "FAILURE"
-					}
-				}
-			}
-
-			//if debug { 
-			//	log.Printf("[DEBUG][%s] DirectAppCall: result length %d, status %s", execution.ExecutionId, len(singleResult.Result), status)
-			//}
-
-			return withAppActionResource(resolvedAppId, action.Name, []byte(singleResult.Result)), debugUrl, resolvedAppName, []string{}, action.Name, nil
+			return withAppActionResource(resolvedAppId, actionName, []byte(singleResult.Result)), nil
 		}
 
 		if len(singleResult.Errors) > 0 {
 			errMsg := strings.Join(singleResult.Errors, "\n")
-			return []byte(errMsg), debugUrl, resolvedAppName, []string{}, action.Name, errors.New(errMsg)
+			return []byte(errMsg), errors.New(errMsg)
 		}
 	}
 
 	// Fallback: return raw body when the response isn't a well-formed SingleResult
-	return respBody, debugUrl, resolvedAppName, []string{}, action.Name, nil
+	return respBody, nil
 }
 
 // This is JUST for Singul actions with AI agents.

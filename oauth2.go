@@ -2983,6 +2983,10 @@ func safeGetAppForOAuth(ctx context.Context, appId string, user User) (app *Work
 			if cacheData, ok := cached.([]uint8); ok && len(cacheData) > 0 {
 				var cachedApp WorkflowApp
 				if uerr := json.Unmarshal(cacheData, &cachedApp); uerr == nil && cachedApp.ID != "" {
+					// The cache holds the stored app; GetApp would apply a local spec (SHUFFLE_APP_SPECS) on top
+					if actions, ok := getLocalAppSpecActions(cachedApp.ID); ok {
+						cachedApp.Actions = actions
+					}
 					return &cachedApp, nil
 				}
 			}
@@ -3030,6 +3034,13 @@ func resolveSingleOAuthApp(ctx context.Context, user User, rawTarget string) *Wo
 		appIDCandidate = strings.TrimSpace(parts[0])
 		if len(parts) > 1 {
 			slugCandidate = strings.TrimSpace(parts[1])
+		}
+	}
+
+	// Internal apps (shuffle_apps, the workflow builder) are addressed by name in MCP URLs, but aren't found by a name search
+	for internalId, internalName := range internalAgentApps {
+		if normalizeToolName(appIDCandidate) == normalizeToolName(internalName) {
+			appIDCandidate = internalId
 		}
 	}
 

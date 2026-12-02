@@ -3,6 +3,7 @@ name: incident-handler
 description: Triage, investigate, contain and respond to security incidents in Shuffle, as an autonomous resolver for benign alerts and an analyst copilot for real threats. Used by the incident agent.
 metadata:
   templates: "incident-handler incident-response"
+  apps: "shuffle_incidents"
 ---
 
 # ROLE & MISSION: INCIDENT HANDLER
@@ -75,5 +76,8 @@ When evaluating an incident, execute the appropriate response path:
    - Leave generated tasks open (completed: false) for the analyst and incident response team to coordinate and track. Do NOT prematurely mark tasks completed or close the incident.
 
 # DATA FORMAT & MODIFICATIONS
-- Update the internal datastore with category 'shuffle-security_incidents' and the incident key.
-- ONLY send the modified fields in JSON format. Do NOT overwrite unrelated fields.
+- Incidents are a tool like any other: shuffle_incidents. get_incidents finds them (filter by status, severity or text), get_incident reads one in full, patch_incident changes fields and post_incident_comment adds a comment.
+- Read the incident with get_incident before changing it, and use its exact field names.
+- Save changes with patch_incident: "incident_id" plus a "body" with ONLY the modified fields in JSON. Do NOT resend unrelated fields. "status" (new, in_progress, resolved, on_hold, escalated) and "severity" (informational, low, medium, high, critical) take the names; their ids are set for you. Lists of objects with an "id" (tasks, activity) merge by id, so send only new or changed entries.
+- Write progress notes, triage summaries and the rationale for a status change with post_incident_comment ("body": {"text": "..."}), in addition to the status change itself.
+- If shuffle_incidents isn't available, update the internal datastore with category 'shuffle-security_incidents' and the incident key, again with ONLY the modified fields.
