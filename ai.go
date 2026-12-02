@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -8540,7 +8541,7 @@ func approvalTargets(fields []Valuereplace) []string {
 }
 
 func shortApprovalHash(value string) string {
-	return fmt.Sprintf("%x", sha1.Sum([]byte(value)))[:12]
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))[:12]
 }
 
 func approvalFieldValue(fields []Valuereplace, names ...string) string {

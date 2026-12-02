@@ -40414,8 +40414,7 @@ func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
 
 	apps, orgApps := getCatalogCandidateApps(ctx, user, query, appFilter, includeInternal)
 	if len(apps) == 0 {
-		resp.WriteHeader(404)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "No app found for '%s'. Try another app name or describe the action instead."}`, catalogTruncate(appFilter+" "+query, 100))))
+		writeSecurityRecords(resp, 404, map[string]interface{}{"success": false, "reason": fmt.Sprintf("No app found for '%s'. Try another app name or describe the action instead.", catalogTruncate(appFilter+" "+query, 100))})
 		return
 	}
 
@@ -40575,8 +40574,7 @@ func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 	allApps := getCatalogApps(ctx, user, request.URL.Query().Get("include_internal") == "true")
 	apps := resolveAgentApps(ctx, user, allApps, []string{appRef}, []string{appRef})
 	if len(apps) == 0 {
-		resp.WriteHeader(404)
-		resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "App '%s' not found. Use search_actions to find it."}`, catalogTruncate(appRef, 80))))
+		writeSecurityRecords(resp, 404, map[string]interface{}{"success": false, "reason": fmt.Sprintf("App '%s' not found. Use search_actions to find it.", catalogTruncate(appRef, 80))})
 		return
 	}
 
