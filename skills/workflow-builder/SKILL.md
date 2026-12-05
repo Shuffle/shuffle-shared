@@ -54,7 +54,7 @@ Safety while testing:
 WIRING DATA: $references
 
 A node reads earlier results through $references, which Shuffle replaces with text before the node runs. A reference that doesn't resolve does not raise an error: the node runs with an empty or wrong value and still shows SUCCESS. So never guess a path; base it on output you have seen.
-- $<label> is the whole result of the node with that label (case-insensitive, spaces become _). $exec is the trigger's input. Only nodes that run before this one, connected by branches, can be referenced.
+- $<label> is the whole result of the node with that label, written in lowercase with spaces as _: a node labelled "Find Invite Emails" is $find_invite_emails, never $Find_Invite_Emails. $exec is the trigger's input. Only nodes that run before this one, connected by branches, can be referenced.
 - Step into objects with dots: $get_ticket.body.fields.summary
 - Lists use #, never a bare number: .#0 is the first item, .#max the last, .# every item (the node then runs once per item). $get_emails.body.messages.#0.id is right; $get_emails.body.messages.0.id resolves to nothing.
 - App actions (apps built from an API, like Gmail, Notion, Jira) always return {"status": <HTTP code>, "body": <the API's response>, "url", "headers"}. The API's data is under .body, e.g. $get_emails.body.messages, and the node shows SUCCESS even when status is 400 or 401.

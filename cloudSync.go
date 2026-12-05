@@ -2484,6 +2484,10 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 
 // The app action a direct call runs: the schema's parameters with the caller's values on top, the spec's
 // headers resolved for OpenAPI apps, and the flag that skips result polling. Used by agents and MCP.
+var callerBlockedParams = map[string]bool{
+	"url": true, "apikey": true, "api_key": true, "access_token": true, "username_basic": true, "password_basic": true, "authorization": true,
+}
+
 func buildDirectAppAction(ctx context.Context, resolvedApp WorkflowApp, actionName string, fields []Valuereplace, environment string) Action {
 	action := Action{
 		AppID:      resolvedApp.ID,
@@ -2518,6 +2522,12 @@ func buildDirectAppAction(ctx context.Context, resolvedApp WorkflowApp, actionNa
 	for _, field := range decision.Fields {
 		// The user's approval note, not an app parameter
 		if field.Key == "approve" {
+			continue
+		}
+
+		// OpenAPI apps: the base URL and credentials come from the app and the saved auth, never the caller,
+		// so a call can't be pointed at another host
+		if resolvedApp.Generated && callerBlockedParams[strings.ToLower(strings.TrimSpace(field.Key))] {
 			continue
 		}
 
@@ -3057,7 +3067,7 @@ func isAgentToolAllowed(agentOutput AgentOutput, decision AgentDecision) (bool, 
 		}
 	}
 
-	// Builder runs: apps found by the app lookup earlier in this run can be called
+	// Apps found by the app lookup earlier in this run can be called
 	// with the user's saved auth, to look at real data and test nodes.
 	if isToolReadyFromBuilderLookup(agentOutput, decision.Tool) {
 		return true, nil
@@ -3076,13 +3086,9 @@ func isAgentDecisionApproved(decision AgentDecision) bool {
 	return false
 }
 
-// True if an app lookup (search_actions or get_action) in this builder run returned the
+// True if an app lookup (search_actions or get_action) in this run returned the
 // tool as authenticated, or as needing no authentication.
 func isToolReadyFromBuilderLookup(agentOutput AgentOutput, tool string) bool {
-	if !isWorkflowBuilderTemplate(agentOutput.Template) {
-		return false
-	}
-
 	wanted := normalizeAgentToolName(tool)
 	if len(wanted) == 0 {
 		return false
@@ -3243,22 +3249,29 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 	} else {
 		toolAllowed, allowedTools := isAgentToolAllowed(agentOutput, decision)
 
-		// Builder runs: covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go
+		// Any app in Shuffle can be added to the session; the approval below asks the user first
+		if !toolAllowed {
+			if _, found := resolveAgentDecisionApp(ctx, execution, getAgentOrgUser(ctx, execution), decision.Tool); found {
+				toolAllowed = true
+			}
+		}
+
+		// Covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go
 		approval := builderApproval{Mode: "run"}
-		if toolAllowed && isWorkflowBuilderTemplate(agentOutput.Template) && decision.Category == "singul" {
-			approval = evaluateBuilderApproval(ctx, execution, agentOutput.Decisions, decision)
+		if toolAllowed && decision.Category == "singul" {
+			approval = evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
 			decision.RunDetails.ApprovalScope = approval.Scope
 			decision.RunDetails.ApprovalCovers = approval.Covers
 		}
 
 		if !toolAllowed {
 			decision.RunDetails.Status = "FAILURE"
-			decision.RunDetails.RawResponse = fmt.Sprintf("Tool '%s' is not allowed for this run. Allowed tools: %s", decision.Tool, strings.Join(allowedTools, ", "))
+			decision.RunDetails.RawResponse = fmt.Sprintf("No app named '%s' was found in Shuffle. Find the app with shuffle_apps search_actions and call it by the name it returns. Tools already in this run: %s", decision.Tool, strings.Join(allowedTools, ", "))
 			if debug {
 				log.Printf("[WARNING][%s] AI Agent blocked disallowed tool '%s' for decision %s. Allowed tools: %s", execution.ExecutionId, decision.Tool, decision.RunDetails.Id, strings.Join(allowedTools, ", "))
 			}
-		} else if addedNodes := countBuilderActionNodesAdded(decision); isWorkflowBuilderTemplate(agentOutput.Template) && addedNodes > 1 {
-			// Builder runs: one action node per update, so each node is tested on real data before the next is built
+		} else if addedNodes := countBuilderActionNodesAdded(decision); isBuilderAppTool(decision.Tool) && addedNodes > 1 {
+			// One action node per update, so each node is tested on real data before the next is built
 			decision.RunDetails.Status = "FAILURE"
 			decision.RunDetails.RawResponse = fmt.Sprintf(`{"success": false, "reason": "Nothing was changed. This update adds %d action nodes; add ONE action node per put_agent_update (its branch and set_start_node can go with it). Then test that node by calling its app action with the same parameters on real data, and build the next node from that output. Triggers don't count towards the limit."}`, addedNodes)
 		} else if approval.Mode == "refuse" {
@@ -3267,7 +3280,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			decision.RunDetails.Status = "FAILURE"
 			decision.RunDetails.RawResponse = builderApprovalRefusal(approval)
 		} else if approval.Mode == "ask" {
-			// Builder runs: steps outside an approved scope wait for the user's approval in the agent UI
+			// Steps outside an approved scope wait for the user's approval in the agent UI
 			log.Printf("[INFO][%s] AI Agent: holding decision %s (%s / %s) for user approval, scope %s", execution.ExecutionId, decision.RunDetails.Id, decision.Tool, decision.Action, approval.Scope)
 			decision.ApprovalRequired = true
 			decision.RunDetails.Status = "WAITING"
@@ -3326,7 +3339,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			} else {
 				decision.RunDetails.Status = "FINISHED"
 
-				if isWorkflowBuilderTemplate(agentOutput.Template) && strings.Contains(strings.ToLower(decision.Action), "create_workflow") {
+				if isBuilderAppTool(decision.Tool) && strings.Contains(strings.ToLower(decision.Action), "create_workflow") {
 					linkBuilderRunToCreatedWorkflow(ctx, execution.ExecutionId, decision.RunDetails.RawResponse)
 				}
 			}

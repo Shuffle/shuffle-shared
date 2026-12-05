@@ -8433,10 +8433,13 @@ You MUST use this exact workflow_id in every single put_agent_update operation. 
 // ---- Workflow builder: app calls with the user's auth + approval for writes ----
 
 // ---- Builder approvals ----
-// In builder runs the agent calls real apps with the user's saved auth to look at data and test nodes.
+// Every agent session, whatever its template, calls real apps with the user's saved auth. The backend
+// decides which steps wait for the user; the model can't approve its own steps.
 // Approving a held step approves its scope for the rest of the chat, so repeats and retries of the same
 // thing don't ask again:
 //   builder edits and lookups: never ask (they only touch the draft)
+//   Shuffle's own apps (incidents, vulnerabilities, files): never ask, except deletes
+//   apps configured on the agent (node tools, permissions tab): never ask, except destructive and run
 //   read:        app + account        (first read of an app asks; an approved write to it covers reads too)
 //   write:       app + account + action + target fields (content may change)
 //   destructive: never reused, asks every time
@@ -8593,6 +8596,11 @@ func builderApprovalScope(decision AgentDecision, appKey, appName, authId string
 		return "http", "http:" + method + ":" + url, fmt.Sprintf("%s %s for the rest of this chat.", method, url)
 	}
 
+	// Shuffle's own apps: writes run, deletes ask
+	if isInternalAgentApp(appKey, decision.Tool) && (entry == nil || entry.Safety != "destructive") {
+		return "builder", "", ""
+	}
+
 	account := appKey + "|" + authId
 	if entry == nil {
 		allFields, _ := json.Marshal(approvalTargets(decision.Fields))
@@ -8732,7 +8740,8 @@ func getAgentAppAuthId(ctx context.Context, orgId string, app WorkflowApp) strin
 	return found
 }
 
-func evaluateBuilderApproval(ctx context.Context, execution WorkflowExecution, history []AgentDecision, decision AgentDecision) builderApproval {
+// configuredTools: the agent's allowed_actions. Apps the admin put there were approved up front.
+func evaluateAgentApproval(ctx context.Context, execution WorkflowExecution, history []AgentDecision, decision AgentDecision, configuredTools []string) builderApproval {
 	if isAgentDecisionApproved(decision) {
 		return builderApproval{Mode: "run", Scope: decision.RunDetails.ApprovalScope, Covers: decision.RunDetails.ApprovalCovers}
 	}
@@ -8754,11 +8763,37 @@ func evaluateBuilderApproval(ctx context.Context, execution WorkflowExecution, h
 	}
 
 	kind, scope, covers := builderApprovalScope(decision, appKey, appName, authId, entry, runFingerprint)
+	if kind != "builder" && kind != "destructive" && kind != "run" && isConfiguredAgentTool(configuredTools, decision.Tool) {
+		return builderApproval{Mode: "run", Scope: scope, Covers: covers}
+	}
+
 	mode, note := decideBuilderApproval(history, decision, kind, scope)
 	if len(note) > 0 {
 		covers = note + " " + covers
 	}
 	return builderApproval{Mode: mode, Scope: scope, Covers: covers}
+}
+
+func isInternalAgentApp(appId, tool string) bool {
+	if _, internal := internalAgentApps[appId]; internal {
+		return true
+	}
+	for _, name := range internalAgentApps {
+		if normalizeAgentToolName(name) == normalizeAgentToolName(tool) {
+			return true
+		}
+	}
+	return false
+}
+
+func isConfiguredAgentTool(configuredTools []string, tool string) bool {
+	wanted := normalizeAgentToolName(tool)
+	for _, configured := range getAllowedAgentTools(configuredTools) {
+		if len(wanted) > 0 && configured == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func builderApprovalRefusal(approval builderApproval) string {
@@ -9641,50 +9676,73 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 		}
 	}
 
+	// An agent given the workflow builder app is a builder run, wherever it was started from
+	if len(template) == 0 {
+		for _, param := range startNode.Parameters {
+			if param.Name == "action" && strings.Contains(strings.ToLower(param.Value), workflowBuilderAppId) {
+				template = "workflow-builder"
+				break
+			}
+		}
+	}
+
 	if len(template) > 0 {
 		templateSystemRule, templateContext, requiredApps, err = getTemplateContext(ctx, template, execution)
 		if err != nil {
 			log.Printf("[ERROR][%s] Failed to get template context: %v", execution.ExecutionId, err)
-		} else if len(requiredApps) > 0 {
-			requiredAppsValue := strings.Join(requiredApps, ",")
+		}
+	}
 
-			mergedIntoExisting := false
-			for paramIndex, param := range startNode.Parameters {
-				if param.Name == "action" {
-					existingParts := strings.Split(param.Value, ",")
-					toAdd := []string{}
-					for _, req := range requiredApps {
-						alreadyHas := false
-						reqClean := strings.TrimPrefix(req, "app:")
-						for _, exist := range existingParts {
-							existClean := strings.TrimPrefix(strings.TrimSpace(exist), "app:")
-							if strings.EqualFold(existClean, reqClean) {
-								alreadyHas = true
-								break
-							}
-						}
-						if !alreadyHas {
-							toAdd = append(toAdd, req)
+	// Every session has shuffle_apps (search, get_action, skills). Other apps are added with the user's approval.
+	hasShuffleApps := strings.Contains(strings.ToLower(strings.Join(requiredApps, ",")), shuffleAppsAppId)
+	for _, param := range startNode.Parameters {
+		if param.Name == "action" && strings.Contains(strings.ToLower(param.Value), shuffleAppsAppId) {
+			hasShuffleApps = true
+		}
+	}
+	if !hasShuffleApps {
+		requiredApps = append(requiredApps, fmt.Sprintf("app:%s:%s", shuffleAppsAppId, shuffleAppsAppName))
+	}
+
+	if len(requiredApps) > 0 {
+		requiredAppsValue := strings.Join(requiredApps, ",")
+
+		mergedIntoExisting := false
+		for paramIndex, param := range startNode.Parameters {
+			if param.Name == "action" {
+				existingParts := strings.Split(param.Value, ",")
+				toAdd := []string{}
+				for _, req := range requiredApps {
+					alreadyHas := false
+					reqClean := strings.TrimPrefix(req, "app:")
+					for _, exist := range existingParts {
+						existClean := strings.TrimPrefix(strings.TrimSpace(exist), "app:")
+						if strings.EqualFold(existClean, reqClean) {
+							alreadyHas = true
+							break
 						}
 					}
-					if len(toAdd) > 0 {
-						if len(startNode.Parameters[paramIndex].Value) > 0 {
-							startNode.Parameters[paramIndex].Value += "," + strings.Join(toAdd, ",")
-						} else {
-							startNode.Parameters[paramIndex].Value = strings.Join(toAdd, ",")
-						}
+					if !alreadyHas {
+						toAdd = append(toAdd, req)
 					}
-					mergedIntoExisting = true
-					break
 				}
+				if len(toAdd) > 0 {
+					if len(startNode.Parameters[paramIndex].Value) > 0 {
+						startNode.Parameters[paramIndex].Value += "," + strings.Join(toAdd, ",")
+					} else {
+						startNode.Parameters[paramIndex].Value = strings.Join(toAdd, ",")
+					}
+				}
+				mergedIntoExisting = true
+				break
 			}
+		}
 
-			if !mergedIntoExisting {
-				startNode.Parameters = append(startNode.Parameters, WorkflowAppActionParameter{
-					Name:  "action",
-					Value: requiredAppsValue,
-				})
-			}
+		if !mergedIntoExisting {
+			startNode.Parameters = append(startNode.Parameters, WorkflowAppActionParameter{
+				Name:  "action",
+				Value: requiredAppsValue,
+			})
 		}
 	}
 
@@ -9772,9 +9830,9 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 			param.Value = strings.ReplaceAll(param.Value, "app:undefined:api,", "")
 			param.Value = strings.ReplaceAll(param.Value, "app:undefined:api", "")
 
-			// Builder runs: apps the lookup returned as ready become real tools in the next turns,
+			// Apps the lookup returned as ready become real tools in the next turns,
 			// so the agent can read their data and test nodes instead of guessing
-			if param.Name == "action" && createNextActions && isWorkflowBuilderTemplate(template) {
+			if param.Name == "action" && createNextActions {
 				for _, extraTool := range getBuilderReadyAppTools(ctx, execution, startNode.ID) {
 					appId := strings.Split(extraTool, ":")[1]
 					if !strings.Contains(strings.ToLower(param.Value), strings.ToLower(appId)) {
@@ -9801,7 +9859,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 				if trimmedActionStr == "" || trimmedActionStr == "openai" {
 					continue
 				}
-				if isWorkflowBuilderTemplate(template) && (strings.Contains(trimmedActionStr, appManagementAppId) || strings.Contains(trimmedActionStr, "shuffles_app_management")) {
+				if (strings.Contains(trimmedActionStr, appManagementAppId) || strings.Contains(trimmedActionStr, "shuffles_app_management")) {
 					continue
 				}
 
@@ -10044,9 +10102,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 					return sortedAppActions[i].Name < sortedAppActions[j].Name
 				})
 
-				if isWorkflowBuilderTemplate(template) {
-					sortedAppActions = withoutRetiredBuilderActions(sortedAppActions)
-				}
+				sortedAppActions = withoutRetiredBuilderActions(sortedAppActions)
 
 				// Cuts off the potential md5:appname or uuid:appname prefix
 				baseToolName := trimmedActionStr
@@ -10541,7 +10597,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 						foundContinuation = true
 
 						// Without this, the agent answers from its memory of a workflow that was since reverted or edited
-						if sessionWorkflowID := getAgentSessionWorkflowID(execution); isWorkflowBuilderTemplate(template) && len(sessionWorkflowID) > 0 && AgentWorkflowChangedSinceSeen(ctx, sessionWorkflowID) {
+						if sessionWorkflowID := getAgentSessionWorkflowID(execution); len(sessionWorkflowID) > 0 && AgentWorkflowChangedSinceSeen(ctx, sessionWorkflowID) {
 							workflowChangedNote = fmt.Sprintf("SYSTEM NOTE: Workflow %s was changed outside this chat since you last read or edited it (for example reverted or edited by the user). What you saw before may be out of date. Call get_minimal_workflow before answering about the workflow or changing it.", sessionWorkflowID)
 							log.Printf("[INFO][%s] AI Agent continuation: workflow %s changed outside the chat, telling the agent to re-read it", execution.ExecutionId, sessionWorkflowID)
 						}
@@ -11907,10 +11963,10 @@ data_filter:
 				}
 			}
 
-			// Builder runs: the backend decides from the step's scope, never the model (see Builder approvals).
+			// The backend decides from the step's scope, never the model (see Builder approvals).
 			// A refused step is failed with a reason in RunAgentDecisionAction.
-			if (isWorkflowBuilderTemplate(template) || isWorkflowBuilderTemplate(agentOutput.Template)) && decision.Category == "singul" {
-				approval := evaluateBuilderApproval(ctx, execution, agentOutput.Decisions, decision)
+			if decision.Category == "singul" {
+				approval := evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
 				decision.ApprovalRequired = approval.Mode == "ask"
 				decision.RunDetails.ApprovalScope = approval.Scope
 				decision.RunDetails.ApprovalCovers = approval.Covers
@@ -11930,7 +11986,8 @@ data_filter:
 						ctx,
 						fmt.Sprintf("Agent - approval required for '%s'", mappedDecision.Tool),
 						fmt.Sprintf("Approval required during agent run."),
-						fmt.Sprintf("/forms/%s?authorization=%s&reference_execution=%s&source_node=%s&decision_id=%s&backend_url=%s", execution.WorkflowId, execution.Authorization, execution.ExecutionId, startNode.ID, mappedDecision.RunDetails.Id, backendUrl),
+						// The agent chat shows the approval card; the answer handler still takes form submissions from links already sent
+						fmt.Sprintf("/agents?execution_id=%s&authorization=%s", execution.ExecutionId, url.QueryEscape(execution.Authorization)),
 						execution.ExecutionOrg,
 						false,
 						"MEDIUM",

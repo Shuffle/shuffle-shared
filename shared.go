@@ -41405,7 +41405,7 @@ func getWorkflowBuilderRequest(execution WorkflowExecution, decision AgentDecisi
 		fields[normalizeToolName(field.Key)] = value
 	}
 
-	if sessionWorkflowID := getAgentSessionWorkflowID(execution); len(fields["workflowid"]) == 0 && len(sessionWorkflowID) > 0 && isWorkflowBuilderTemplate(getAgentNodeParam(execution, "template")) {
+	if sessionWorkflowID := getAgentSessionWorkflowID(execution); len(fields["workflowid"]) == 0 && len(sessionWorkflowID) > 0 {
 		fields["workflowid"] = sessionWorkflowID
 	}
 
@@ -42074,6 +42074,45 @@ func runWorkflowBuilderDecisionInProcess(execution WorkflowExecution, decision A
 // How long the agent's unsaved edits are kept
 const agentWorkflowDraftMinutes = 24 * 60
 
+var nodeReferencePattern = regexp.MustCompile(`\$([A-Za-z0-9_]+)`)
+
+// Node references are always lowercase ($find_invite_emails, not $Find_Invite_Emails). Only the label part
+// changes: the field path after it is left as written, as API fields can be case-sensitive.
+func lowercaseNodeReferences(workflow *Workflow, operations []WorkflowOperation) {
+	labels := map[string]bool{}
+	addLabel := func(label string) {
+		if len(label) > 0 {
+			labels[strings.ToLower(strings.ReplaceAll(label, " ", "_"))] = true
+		}
+	}
+	if workflow != nil {
+		for _, action := range workflow.Actions {
+			addLabel(action.Label)
+		}
+		for _, trigger := range workflow.Triggers {
+			addLabel(trigger.Label)
+		}
+	}
+	for _, operation := range operations {
+		node := struct {
+			Label string `json:"label"`
+		}{}
+		if json.Unmarshal(operation.Data, &node) == nil {
+			addLabel(node.Label)
+		}
+	}
+
+	for i := range operations {
+		operations[i].Data = nodeReferencePattern.ReplaceAllFunc(operations[i].Data, func(match []byte) []byte {
+			lower := strings.ToLower(string(match[1:]))
+			if labels[lower] {
+				return []byte("$" + lower)
+			}
+			return match
+		})
+	}
+}
+
 func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Request) {
 	cors := HandleCors(resp, request)
 	if cors {
@@ -42181,6 +42220,8 @@ func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Reque
 
 	// Collect stream ops as we apply each operation.
 	var streamOps []StreamWorkflowOperation
+
+	lowercaseNodeReferences(workflow, setOpsReq.Operations)
 
 	for opIndex, operation := range setOpsReq.Operations {
 		if operation.Op == "save_workflow" {

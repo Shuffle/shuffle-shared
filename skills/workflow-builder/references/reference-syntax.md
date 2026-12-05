@@ -11,7 +11,7 @@ Shuffle replaces every $reference in a node's parameters with text just before t
 | $<label>.body.id | A field inside that result |
 | $<variable_name> | A workflow variable or execution variable |
 
-Labels match case-insensitively, and spaces in a label become _: a node labelled "Get Emails" is $get_emails. Only nodes that run before this one on the same branch path can be referenced.
+Write the label in lowercase, with spaces as _: a node labelled "Get Emails" is $get_emails, never $Get_Emails. Only nodes that run before this one on the same branch path can be referenced.
 
 ## Objects
 Step in with dots: $get_ticket.body.fields.priority.name
