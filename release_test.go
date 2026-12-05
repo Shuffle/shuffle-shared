@@ -4993,3 +4993,54 @@ func TestDatastoreEnrichmentsTagsRevisionsSuborgAndTimeout(t *testing.T) {
 		t.Fatalf("expected expired_key to be auto-removed by category Timeout=120, got %+v", ttlKeys)
 	}
 }
+
+// ---- Agent approvals for every session ----
+
+func TestAgentApprovalScopes(t *testing.T) {
+	step := func(tool, action string) AgentDecision {
+		return AgentDecision{Tool: tool, Action: action, RunDetails: AgentDecisionRunDetails{Id: "d1"}}
+	}
+
+	// Shuffle's own apps: writes run, deletes ask
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "patch_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "patch_incident", Safety: "write"}, ""); kind != "builder" {
+		t.Fatalf("internal write should never ask, got kind %s", kind)
+	}
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "delete_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "delete_incident", Safety: "destructive"}, ""); kind != "destructive" {
+		t.Fatalf("internal delete should ask, got kind %s", kind)
+	}
+
+	// Matched by name when the app lookup didn't resolve it
+	if kind, _, _ := builderApprovalScope(step("shuffle_vulnerabilities", "patch_vulnerability"), "shuffle vulnerabilities", "shuffle_vulnerabilities", "", nil, ""); kind != "builder" {
+		t.Fatalf("internal write by name should never ask, got kind %s", kind)
+	}
+
+	// A third-party app's first read asks, and a later read of it runs once that was approved
+	kind, scope, _ := builderApprovalScope(step("virustotal", "get_ip_report"), "vt", "VirusTotal", "auth1", &CatalogActionEntry{Action: "get_ip_report", Safety: "read"}, "")
+	if mode, _ := decideBuilderApproval(nil, step("virustotal", "get_ip_report"), kind, scope); mode != "ask" {
+		t.Fatalf("first read of a new app should ask, got %s", mode)
+	}
+	approved := step("virustotal", "get_ip_report")
+	approved.RunDetails = AgentDecisionRunDetails{Id: "d0", ApprovalScope: scope}
+	approved.Fields = []Valuereplace{{Key: "approve", Value: "Approved to continue at now"}}
+	if mode, _ := decideBuilderApproval([]AgentDecision{approved}, step("virustotal", "get_ip_report"), kind, scope); mode != "run" {
+		t.Fatalf("approved read scope should run, got %s", mode)
+	}
+
+	// Apps configured on the agent count as approved, by name
+	if !isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "CrowdStrike Falcon") {
+		t.Fatalf("configured tool not recognised")
+	}
+	if isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "gmail") {
+		t.Fatalf("unconfigured tool treated as configured")
+	}
+}
+
+func TestLowercaseNodeReferences(t *testing.T) {
+	workflow := &Workflow{Actions: []Action{{Label: "Find Invite Emails"}}}
+	ops := []WorkflowOperation{{Op: "add_node", Data: json.RawMessage(`{"label":"Create Page","params":{"id":"$Find_Invite_Emails.body.messages.#0.id","other":"$Unknown_Var","next":"$Create_Page.body.Items"}}`)}}
+	lowercaseNodeReferences(workflow, ops)
+	want := `{"label":"Create Page","params":{"id":"$find_invite_emails.body.messages.#0.id","other":"$Unknown_Var","next":"$create_page.body.Items"}}`
+	if string(ops[0].Data) != want {
+		t.Fatalf("got %s", ops[0].Data)
+	}
+}
