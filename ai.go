@@ -11906,7 +11906,7 @@ func expectedCategory(action string) string {
 	switch action {
 	case "finish":
 		return "finish"
-	case "ask", "question", "answer", "add_tool":
+	case "ask", "question", "answer", "add_tool", "inspect_result":
 		return "standalone"
 	default:
 		return "singul"
