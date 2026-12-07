@@ -41668,13 +41668,13 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 	appRef, actionName := unifiedMCPArg(args, "app"), unifiedMCPArg(args, "action")
 	apps := resolveAgentApps(ctx, user, getCatalogApps(ctx, user, true), []string{appRef}, []string{appRef})
 	if len(appRef) == 0 || len(apps) == 0 {
-		return fail(fmt.Sprintf("App '%s' not found. Use search to find it.", catalogTruncate(appRef, 80)))
+		return fail(fmt.Sprintf("App %q not found. Use search to find it.", catalogTruncate(appRef, 80)))
 	}
 	app := apps[0]
 
 	entry := findCatalogEntry(getAppActionCatalog(ctx, app), actionName)
 	if entry == nil {
-		return fail(fmt.Sprintf("Action '%s' not found in %s. Use search with app '%s' to list its actions.", catalogTruncate(actionName, 80), app.Name, app.Name))
+		return fail(fmt.Sprintf("Action %q not found in %s. Use search with app %q to list its actions.", catalogTruncate(actionName, 80), app.Name, app.Name))
 	}
 
 	if (len(user.AllowedApps) > 0 && !IsAppAllowedForOAuth(user.AllowedApps, app)) || (len(user.AllowedTools) > 0 && !IsToolAllowedForOAuth(user.AllowedTools, entry.Action, app.ID, app.Name)) {
