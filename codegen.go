@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1499,6 +1500,41 @@ func AddCustomAction(swagger *openapi3.Swagger, api WorkflowApp) (WorkflowAppAct
 
 }
 
+// OpenAPIAppVersion keeps ordinary edits on their current version and gives new
+// action names a new minor version without changing the app's authentication ID.
+func OpenAPIAppVersion(previousVersion string, previousActions, actions []string) (string, error) {
+	if previousVersion == "" {
+		return "1.1.0", nil
+	}
+	known := make(map[string]bool, len(previousActions))
+	for _, name := range previousActions {
+		known[name] = true
+	}
+	for _, name := range actions {
+		if known[name] {
+			continue
+		}
+		version := strings.SplitN(strings.SplitN(previousVersion, "+", 2)[0], "-", 2)[0]
+		parts := strings.Split(version, ".")
+		if len(parts) != 3 {
+			return "", fmt.Errorf("cannot increment OpenAPI app version %q", previousVersion)
+		}
+		var numbers [3]uint64
+		for index, part := range parts {
+			value, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				return "", fmt.Errorf("cannot increment OpenAPI app version %q", previousVersion)
+			}
+			numbers[index] = value
+		}
+		if numbers[1] == ^uint64(0) {
+			return "", fmt.Errorf("cannot increment OpenAPI app version %q: minor version overflow", previousVersion)
+		}
+		return fmt.Sprintf("%d.%d.0", numbers[0], numbers[1]+1), nil
+	}
+	return previousVersion, nil
+}
+
 func GenerateYaml(swagger *openapi3.Swagger, newmd5 string) (*openapi3.Swagger, WorkflowApp, []string, error) {
 	api := WorkflowApp{}
 	//log.Printf("%#v", swagger.Info)
@@ -1545,6 +1581,12 @@ func GenerateYaml(swagger *openapi3.Swagger, newmd5 string) (*openapi3.Swagger, 
 	}
 
 	api.AppVersion = "1.1.0"
+	if value, ok := swagger.Info.ExtensionProps.Extensions["x-shuffle-app-version"]; ok {
+		encoded, err := json.Marshal(value)
+		if err != nil || json.Unmarshal(encoded, &api.AppVersion) != nil || !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9_.-]*)?$`).MatchString(api.AppVersion) {
+			return swagger, WorkflowApp{}, nil, errors.New("x-shuffle-app-version must be a Docker-tag-safe semantic version")
+		}
+	}
 	api.Environment = "Shuffle"
 	api.SmallImage = ""
 	api.LargeImage = ""
@@ -3952,7 +3994,7 @@ func HandlePut(swagger *openapi3.Swagger, api WorkflowApp, extraParameters []Wor
 }
 
 func GetAppRequirements() string {
-	return "requests==2.32.3\ncertifi>=2026.10.23\nurllib3==2.3.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.41"
+	return "requests==2.34.2\ncertifi>=2026.10.23\nurllib3==2.8.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.42"
 }
 
 // Removes JSON values from the input
@@ -4234,9 +4276,41 @@ func (w countingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// DockerImageBuildTag identifies an exact locally built image, independently of
+// mutable name/version aliases. It is also used when confirming Worker refreshes.
+func DockerImageBuildTag(imageName, imageID string) (string, error) {
+	if !strings.HasPrefix(imageID, "sha256:") || len(imageID) != 71 {
+		return "", errors.New("expected a sha256 Docker image ID")
+	}
+	if _, err := hex.DecodeString(strings.TrimPrefix(imageID, "sha256:")); err != nil {
+		return "", errors.New("invalid Docker image ID")
+	}
+	separator := strings.LastIndex(imageName, ":")
+	if strings.Contains(imageName, "@") || separator <= strings.LastIndex(imageName, "/") {
+		return "", errors.New("expected a tagged Docker image name")
+	}
+	return imageName[:separator] + ":build-" + strings.TrimPrefix(imageID, "sha256:"), nil
+}
+
 func DownloadDockerImageBackend(topClient *http.Client, imageName string) error {
+	return downloadDockerImageBackend(context.Background(), topClient, imageName, false, "")
+}
+
+// RefreshDockerImageBackend bypasses the download cache and follows the save
+// request's cancellation while obtaining the newly built image.
+func RefreshDockerImageBackend(ctx context.Context, topClient *http.Client, imageName, expectedImageID string) error {
+	if _, err := DockerImageBuildTag(imageName, expectedImageID); err != nil {
+		return err
+	}
+	return downloadDockerImageBackend(ctx, topClient, imageName, true, expectedImageID)
+}
+
+func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, imageName string, force bool, expectedImageID string) error {
 	// Check environment SHUFFLE_AUTO_IMAGE_DOWNLOAD
 	if os.Getenv("SHUFFLE_AUTO_IMAGE_DOWNLOAD") == "false" {
+		if force {
+			return errors.New("cannot refresh image while SHUFFLE_AUTO_IMAGE_DOWNLOAD is false")
+		}
 		log.Printf("[DEBUG] SHUFFLE_AUTO_IMAGE_DOWNLOAD is false. NOT downloading image %s", imageName)
 		return nil
 	}
@@ -4244,20 +4318,22 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	var dwnImage sync.Mutex
 
 	// Remove from downloadedImages after 5 minutes for a redownload
-	time.AfterFunc(time.Minute*5, func() {
-		dwnImage.Lock()
-		defer dwnImage.Unlock()
+	if !force {
+		time.AfterFunc(time.Minute*5, func() {
+			dwnImage.Lock()
+			defer dwnImage.Unlock()
 
-		cleanedImages := downloadedImages[:0] // len=0 cap=same, ptr same
-		for _, img := range downloadedImages {
-			if img != imageName {
-				cleanedImages = append(cleanedImages, img)
+			cleanedImages := downloadedImages[:0] // len=0 cap=same, ptr same
+			for _, img := range downloadedImages {
+				if img != imageName {
+					cleanedImages = append(cleanedImages, img)
+				}
 			}
-		}
-		downloadedImages = cleanedImages
-	})
+			downloadedImages = cleanedImages
+		})
+	}
 
-	if ArrayContains(downloadedImages, imageName) && project.Environment == "worker" {
+	if !force && ArrayContains(downloadedImages, imageName) && project.Environment == "worker" {
 		log.Printf("[DEBUG] Image %s already downloaded - not re-downloading. This only applies to workers.", imageName)
 		return nil
 	}
@@ -4282,7 +4358,11 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	}
 
 	// Set request timeout to 5 min (max)
-	topClient.Timeout = time.Minute * 10
+	requestClient := *topClient
+	if !force || requestClient.Timeout == 0 || requestClient.Timeout > time.Minute*10 {
+		requestClient.Timeout = time.Minute * 10
+	}
+	topClient = &requestClient
 	arch := runtime.GOARCH
 	if strings.Contains(strings.ToLower(arch), "arm") {
 		if strings.Contains(dockerImgUrl, "?") {
@@ -4302,7 +4382,7 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 		return err
 	}
 
-	req, err := http.NewRequest(
+	req, err := http.NewRequestWithContext(ctx,
 		"POST",
 		dockerImgUrl,
 		bytes.NewBuffer(marshalledBody),
@@ -4523,10 +4603,19 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	newImageName := strings.Replace(imageName, "/", "_", -1)
 	newFileName := newImageName + ".tar"
 
-	tar, err := os.Create(newFileName)
+	var tar *os.File
+	if force {
+		tar, err = os.CreateTemp("", "shuffle-image-refresh-*.tar")
+	} else {
+		tar, err = os.Create(newFileName)
+	}
 	if err != nil {
 		log.Printf("[WARNING] Failed creating file: %s", err)
 		return err
+	}
+	if force {
+		newFileName = tar.Name()
+		defer os.Remove(newFileName)
 	}
 
 	defer tar.Close()
@@ -4551,7 +4640,7 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	// actually added. Private/generated apps are stored keyed by app ID, not by
 	// version, so the loaded image rarely carries the name we asked for.
 	preloadImages := map[string]bool{}
-	if existing, listErr := dockercli.ImageList(context.Background(), dockerimage.ListOptions{All: true}); listErr != nil {
+	if existing, listErr := dockercli.ImageList(ctx, dockerimage.ListOptions{All: true}); listErr != nil {
 		log.Printf("[WARNING] Failed listing images before load of %s (continuing): %s", imageName, listErr)
 	} else {
 		for _, item := range existing {
@@ -4560,7 +4649,7 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 	}
 
 	//imageLoadResponse, err := dockercli.ImageLoad(context.Background(), tar)
-	imageLoadResponse, err := dockercli.ImageLoad(context.Background(), tar)
+	imageLoadResponse, err := dockercli.ImageLoad(ctx, tar)
 	if err != nil {
 		log.Printf("[ERROR] Failed loading docker images: %s", err)
 		return err
@@ -4583,13 +4672,19 @@ func DownloadDockerImageBackend(topClient *http.Client, imageName string) error 
 		log.Printf("[ERROR] Error loading image %s: %s", imageName, string(body))
 		return errors.New(string(body))
 	}
+	if force {
+		// Concurrent downloads can add unrelated images. Never choose a new image
+		// by listing order when the caller has supplied an exact build ID.
+		if _, _, err := dockercli.ImageInspectWithRaw(ctx, expectedImageID); err != nil {
+			return fmt.Errorf("expected build was not loaded: %w", err)
+		}
+		return dockercli.ImageTag(ctx, expectedImageID, imageName)
+	}
 
 	baseTag := strings.Split(imageName, ":")
 	if len(baseTag) > 1 {
 		tag := baseTag[1]
 		//log.Printf("[DEBUG] Creating tag copies of downloaded containers from tag %s", tag)
-
-		ctx := context.Background()
 
 		// Find the image the archive just added. We can't assume it is already
 		// tagged as imageName: private apps are saved with a <name>_<appid> tag,

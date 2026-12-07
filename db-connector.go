@@ -9190,11 +9190,13 @@ func fixAppAppend(allApps []WorkflowApp, innerApp WorkflowApp) ([]WorkflowApp, W
 		allApps[newIndex] = newApp
 	} else {
 		if !found {
-			innerApp.Versions = append(innerApp.Versions, AppVersion{
-				Version: innerApp.AppVersion,
-				ID:      innerApp.ID,
-			})
-			innerApp.LoopVersions = append(innerApp.LoopVersions, innerApp.AppVersion)
+			if !ArrayContains(innerApp.LoopVersions, innerApp.AppVersion) {
+				innerApp.Versions = append(innerApp.Versions, AppVersion{
+					Version: innerApp.AppVersion,
+					ID:      innerApp.ID,
+				})
+				innerApp.LoopVersions = append(innerApp.LoopVersions, innerApp.AppVersion)
+			}
 
 			allApps = append(allApps, innerApp)
 		}

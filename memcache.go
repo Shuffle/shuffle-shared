@@ -205,11 +205,13 @@ func (client *shuffleMemcacheClient) Add(item *gomemcache.Item) (bool, error) {
 	for offset := 0; offset < serverCount; offset++ {
 		server := servers[(start+offset)%serverCount]
 		err := server.client.Add(item)
-		if err == nil {
-			// A recovered replica used by this claim must also participate in its release.
+		if err == nil || err == gomemcache.ErrNotStored {
+			// A valid conflict is also a healthy response; the existing claim still wins.
 			client.mutex.Lock()
 			server.disabledUntil = time.Time{}
 			client.mutex.Unlock()
+		}
+		if err == nil {
 			successes++
 			successfulServers = append(successfulServers, server)
 			if successes >= quorum {

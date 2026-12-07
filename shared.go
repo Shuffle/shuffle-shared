@@ -17517,6 +17517,23 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 	}
 	*/
 
+	user, userErr := HandleApiAuthentication(resp, request)
+	if !app.Sharing && !app.Public && userErr != nil {
+		resp.WriteHeader(http.StatusUnauthorized)
+		resp.Write([]byte(`{"success": false}`))
+		return
+	}
+	specID := fileId
+	if version := request.URL.Query().Get("version"); version != "" && version != app.AppVersion {
+		selected, versionErr := GetOpenAPIAppVersion(ctx, *app, version)
+		if versionErr != nil {
+			resp.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(resp).Encode(map[string]interface{}{"success": false, "reason": "Requested app version is not available"})
+			return
+		}
+		app = &selected
+		specID = OpenAPIAppVersionID(fileId, version)
+	}
 	app.ReferenceUrl = ""
 	data, err := json.Marshal(app)
 	if err != nil {
@@ -17538,8 +17555,6 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	user, userErr := HandleApiAuthentication(resp, request)
-
 	openapi, openapiok := request.URL.Query()["openapi"]
 	//if app.Sharing || app.Public || (project.Environment == "cloud" && user.Id == "what") {
 	//log.Printf("SHARING: %s. PUBLIC: %s", app.Sharing, app.Public)
@@ -17548,9 +17563,11 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 			//log.Printf("[DEBUG] Returning app '%s' without OpenAPI", fileId)
 		} else {
 			//log.Printf("CAN SHARE APP!")
-			parsedApi, err := GetOpenApiDatastore(ctx, fileId)
+			parsedApi, err := GetOpenApiDatastore(ctx, specID)
 			if err != nil {
-				go updateOrgAppCache(*app, user)
+				if specID == fileId {
+					go updateOrgAppCache(*app, user)
+				}
 
 				log.Printf("[WARNING] OpenApi doesn't exist for (0): %s - err: %s. Returning basic app", fileId, err)
 				resp.WriteHeader(200)
@@ -17586,7 +17603,9 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 			return
 		}
 
-		go updateOrgAppCache(*app, user)
+		if specID == fileId {
+			go updateOrgAppCache(*app, user)
+		}
 		resp.WriteHeader(200)
 		resp.Write(appdata)
 		return
@@ -17647,7 +17666,7 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 		//log.Printf("Should return WITHOUT openapi")
 	} else {
 		log.Printf("[INFO] Getting app %s (OpenAPI)", fileId)
-		parsedApi, err := GetOpenApiDatastore(ctx, fileId)
+		parsedApi, err := GetOpenApiDatastore(ctx, specID)
 		if err != nil {
 			log.Printf("[INFO] OpenApi doesn't exist for (1): %s - err: %s. Returning basic app.", fileId, err)
 
@@ -17673,7 +17692,9 @@ func GetWorkflowAppConfig(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	// Should add it to their cache in the background
-	go updateOrgAppCache(*app, user)
+	if specID == fileId {
+		go updateOrgAppCache(*app, user)
+	}
 
 	appdata, err = json.Marshal(appReturn)
 	if err != nil {
@@ -30838,6 +30859,38 @@ func findReferenceAppDocs(ctx context.Context, allApps []WorkflowApp) []Workflow
 	}
 
 	return newApps
+}
+
+// go-git does not use GetExternalClient, so pass the operator's CA bundle explicitly.
+func gitCABundle() ([]byte, error) {
+	dir := os.Getenv("SHUFFLE_CERT_DIR")
+	if dir == "" {
+		return nil, nil
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read Git CA directory: %w", err)
+	}
+	var bundle []byte
+	for _, file := range files {
+		ext := strings.ToLower(filepath.Ext(file.Name()))
+		if file.IsDir() || (ext != ".pem" && ext != ".crt") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, file.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("read Git CA %s: %w", file.Name(), err)
+		}
+		if !x509.NewCertPool().AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("Git CA %s contains no valid PEM certificates", file.Name())
+		}
+		bundle = append(bundle, data...)
+		bundle = append(bundle, '\n')
+	}
+	if len(bundle) == 0 {
+		return nil, fmt.Errorf("Git CA directory contains no .crt or .pem certificates")
+	}
+	return bundle, nil
 }
 
 func CheckGitProxy(cloneOptions *git.CloneOptions) *git.CloneOptions {

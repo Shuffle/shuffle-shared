@@ -1238,8 +1238,12 @@ func UploadGitApp(ctx context.Context, identifier, pythoncode, requirements, doc
 	pythonPath := fmt.Sprintf("%s/apps/%s/main.py", org.Id, identifier)
 	requirementsPath := fmt.Sprintf("%s/apps/%s/requirements.txt", org.Id, identifier)
 	dockerfilePath := fmt.Sprintf("%s/apps/%s/Dockerfile", org.Id, identifier)
+	caBundle, err := gitCABundle()
+	if err != nil {
+		return err
+	}
 	cloneOptions := &git.CloneOptions{
-		URL: location,
+		URL: location, CABundle: caBundle,
 	}
 
 	// For Azure DevOps, add additional auth configuration and capability handling
@@ -1376,6 +1380,7 @@ func UploadGitApp(ctx context.Context, identifier, pythoncode, requirements, doc
 	pushOptions := &git.PushOptions{
 		RemoteName: "origin",
 		RefSpecs:   []config.RefSpec{config.RefSpec(ref)},
+		CABundle:   caBundle,
 	}
 
 	// Set authentication for push operations for both Azure DevOps and GitHub
@@ -1537,8 +1542,12 @@ func SetGitWorkflow(ctx context.Context, workflow Workflow, org *Org) error {
 	//filePath := fmt.Sprintf("/%s/%s.json", workflow.Status, workflow.ID)
 	filePath := fmt.Sprintf("%s/%s/%s_%s.json", workflow.ExecutingOrg.Id, workflow.Status, strings.ReplaceAll(workflow.Name, " ", "-"), workflow.ID)
 
+	caBundle, err := gitCABundle()
+	if err != nil {
+		return err
+	}
 	cloneOptions := &git.CloneOptions{
-		URL: location,
+		URL: location, CABundle: caBundle,
 	}
 
 	// For Azure DevOps, add additional auth configuration and capability handling
@@ -1637,6 +1646,7 @@ func SetGitWorkflow(ctx context.Context, workflow Workflow, org *Org) error {
 	pushOptions := &git.PushOptions{
 		RemoteName: "origin",
 		RefSpecs:   []config.RefSpec{config.RefSpec(ref)},
+		CABundle:   caBundle,
 	}
 
 	// Set authentication for push operations for both Azure DevOps and GitHub
