@@ -154,6 +154,7 @@ func getAgentMainSystemPrompt(enableQuestions bool) string {
 	- To read full values without re-calling the external tool, use the native action:
 	  action="inspect_result", category="standalone", tool="core", fields=[{"key": "id", "value": "<_decision_id>"}, {"key": "path", "value": "optional.dot.or[0].path"}, {"key": "search", "value": "optional_keyword"}, {"key": "fields", "value": "optional,comma,keys"}, {"key": "offset", "value": "0"}, {"key": "limit", "value": "25"}]
 	- Be surgical: ALWAYS request the narrowest exact leaf path (e.g. 'headers.X-Robots-Tag' NOT 'headers', 'body.errors' NOT 'body'). When a large list is shown as {"_count": N, "_item": {...}}, NEVER guess or summarize items from the schema — call 'inspect_result' with 'path' + 'fields'/'search'/'offset'/'limit' to read the real data (24KB cap per call). If you need 2-3 small unrelated values from the same response, emit parallel 'inspect_result' actions with the same "i".
+	- Pass-By-Reference: To forward a large or shortened value from a prior decision into a tool field (or 'finish' output) without copying/regenerating it, use '@ref{<_decision_id>.<path>}' (or '@ref{<_decision_id>}' for the full raw response), e.g. '{"key": "code", "value": "@ref{abc123.body.actions[4].parameters[0].value}"}'. The harness replaces '@ref{...}' with the real value at runtime; never reference a decision from the same parallel "i".
 
 	### OUTPUT FORMAT (STRICT JSON). Ensure 'reason' and output fields like 'question' are Markdown formatted for readability.
 
@@ -1652,6 +1653,156 @@ func executeInspectResult(decisions []AgentDecision, fields []Valuereplace) (str
 	return resultStr, nil
 }
 
+func isInsideJSONString(prefix string) bool {
+	inString := false
+	escaped := false
+	for i := 0; i < len(prefix); i++ {
+		ch := prefix[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && inString {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inString = !inString
+		}
+	}
+	return inString
+}
+
+func resolveSingleAgentRef(decisions []AgentDecision, expr string) (string, error) {
+	cleaned := strings.TrimSpace(expr)
+	if len(cleaned) == 0 {
+		return "", fmt.Errorf("empty @ref{} expression")
+	}
+
+	splitIdx := strings.IndexAny(cleaned, ".[")
+	decisionId := cleaned
+	pathExpr := ""
+	if splitIdx >= 0 {
+		decisionId = strings.TrimSpace(cleaned[:splitIdx])
+		pathExpr = strings.TrimPrefix(cleaned[splitIdx:], ".")
+	}
+
+	var target *AgentDecision
+	availableIds := []string{}
+	for i := range decisions {
+		if len(decisions[i].RunDetails.Id) > 0 && decisions[i].Action != "finish" && decisions[i].Category != "finish" {
+			availableIds = append(availableIds, decisions[i].RunDetails.Id)
+		}
+		if len(decisionId) > 0 && decisions[i].RunDetails.Id == decisionId {
+			target = &decisions[i]
+		}
+	}
+	if target == nil {
+		return "", fmt.Errorf("invalid @ref{%s}: decision id '%s' not found (available: %s)", cleaned, decisionId, strings.Join(availableIds, ", "))
+	}
+
+	raw := target.RunDetails.RawResponse
+	if len(raw) == 0 {
+		status := strings.ToUpper(strings.TrimSpace(target.RunDetails.Status))
+		if status == "" || status == "RUNNING" || status == "WAITING" {
+			return "", fmt.Errorf("invalid @ref{%s}: decision '%s' has not completed yet (put dependent calls in the next step 'i', not in parallel)", cleaned, decisionId)
+		}
+		return "", nil
+	}
+
+	if len(pathExpr) == 0 {
+		return raw, nil
+	}
+
+	parsed, err := parseDeepJSON([]byte(raw))
+	if err != nil {
+		return "", fmt.Errorf("invalid @ref{%s}: decision '%s' response is not JSON (use @ref{%s} without a path)", cleaned, decisionId, decisionId)
+	}
+	resolved, pathErr := resolveJSONPath(parsed, pathExpr)
+	if pathErr != nil {
+		return "", fmt.Errorf("invalid @ref{%s}: %w", cleaned, pathErr)
+	}
+
+	switch v := resolved.(type) {
+	case string:
+		return v, nil
+	case nil:
+		return "null", nil
+	default:
+		b, marshalErr := json.Marshal(v)
+		if marshalErr != nil {
+			return "", fmt.Errorf("invalid @ref{%s}: failed encoding value: %w", cleaned, marshalErr)
+		}
+		return string(b), nil
+	}
+}
+
+// Replaces all @ref{<decision_id>.<path>} tokens in a single non-recursive pass so Shuffle $vars and nested refs inside resolved data are never touched.
+// When @ref{...} is embedded inside a quoted JSON string literal, inner quotes/newlines are JSON-escaped automatically.
+func resolveAgentRefString(decisions []AgentDecision, input string) (string, error) {
+	if !strings.Contains(input, "@ref{") {
+		return input, nil
+	}
+
+	trimmed := strings.TrimSpace(input)
+	looksLikeJSON := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
+
+	var out strings.Builder
+	pos := 0
+	for pos < len(input) {
+		relStart := strings.Index(input[pos:], "@ref{")
+		if relStart < 0 {
+			out.WriteString(input[pos:])
+			break
+		}
+		start := pos + relStart
+		out.WriteString(input[pos:start])
+
+		relEnd := strings.IndexByte(input[start+5:], '}')
+		if relEnd < 0 {
+			out.WriteString(input[start:])
+			break
+		}
+		end := start + 5 + relEnd
+
+		resolved, err := resolveSingleAgentRef(decisions, input[start+5:end])
+		if err != nil {
+			return "", err
+		}
+
+		isWholeValue := start == 0 && end+1 == len(input)
+		if !isWholeValue && looksLikeJSON && isInsideJSONString(input[:start]) {
+			if escapedBytes, marshalErr := json.Marshal(resolved); marshalErr == nil && len(escapedBytes) >= 2 {
+				resolved = string(escapedBytes[1 : len(escapedBytes)-1])
+			}
+		}
+
+		out.WriteString(resolved)
+		pos = end + 1
+	}
+
+	return out.String(), nil
+}
+
+func resolveDecisionFieldReferences(decisions []AgentDecision, fields []Valuereplace) ([]Valuereplace, error) {
+	if len(fields) == 0 {
+		return fields, nil
+	}
+	resolved := make([]Valuereplace, len(fields))
+	for i, field := range fields {
+		resolvedField := field
+		if strings.Contains(field.Value, "@ref{") {
+			newVal, err := resolveAgentRefString(decisions, field.Value)
+			if err != nil {
+				return nil, fmt.Errorf("field '%s': %w", field.Key, err)
+			}
+			resolvedField.Value = newVal
+		}
+		resolved[i] = resolvedField
+	}
+	return resolved, nil
+}
+
 type AgentHistoryContext struct {
 	NextStepIndex         int
 	MarshalledDecisions   []byte
@@ -2276,7 +2427,23 @@ func notifyWorkflowStream(ctx context.Context, execution WorkflowExecution, agen
 // Marks the AI Agent run as FINISHED (guaranteeing a final finish decision), persists to DB, and notifies /api/v1/streams for downstream workflow nodes.
 func finishAgentRun(ctx context.Context, execution WorkflowExecution, startNode Action, agentOutput AgentOutput) (Action, error) {
 	nowMs := time.Now().UnixMilli()
+	if strings.Contains(agentOutput.Output, "@ref{") {
+		if resolvedOutput, refErr := resolveAgentRefString(agentOutput.Decisions, agentOutput.Output); refErr == nil {
+			agentOutput.Output = resolvedOutput
+		} else {
+			log.Printf("[WARNING][%s] AI Agent: Failed resolving @ref in finish output: %v", execution.ExecutionId, refErr)
+		}
+	}
+
 	agentOutput.Decisions = ensureFinalFinishDecision(agentOutput.Decisions, agentOutput.Output, nowMs, false)
+	if len(agentOutput.Decisions) > 0 {
+		lastIdx := len(agentOutput.Decisions) - 1
+		if agentOutput.Decisions[lastIdx].Action == "finish" || agentOutput.Decisions[lastIdx].Category == "finish" {
+			if resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions[:lastIdx], agentOutput.Decisions[lastIdx].Fields); refErr == nil {
+				agentOutput.Decisions[lastIdx].Fields = resolvedFields
+			}
+		}
+	}
 
 	updatedExec, updatedOutput, streamNodeResult, saveErr := saveAgentStateToDB(ctx, execution, startNode, agentOutput, AgentStateFinished, "")
 	if saveErr != nil {
@@ -2337,7 +2504,14 @@ func runTool(execution WorkflowExecution, agentOutput AgentOutput, decision Agen
 			return completedDecision
 		}
 		if completedDecision.Action == "inspect_result" {
-			inspectOutput, inspectErr := executeInspectResult(agentOutput.Decisions, completedDecision.Fields)
+			resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions, completedDecision.Fields)
+			if refErr != nil {
+				completedDecision.RunDetails.Status = "FAILURE"
+				completedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
+				completedDecision.RunDetails.RawResponse = refErr.Error()
+				return completedDecision
+			}
+			inspectOutput, inspectErr := executeInspectResult(agentOutput.Decisions, resolvedFields)
 			completedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
 			if inspectErr != nil {
 				completedDecision.RunDetails.Status = "FAILURE"
@@ -2364,7 +2538,17 @@ func runTool(execution WorkflowExecution, agentOutput AgentOutput, decision Agen
 		return completedDecision
 	}
 
-	rawResponse, debugUrl, resolvedAppName, categoryLabels, actionName, runError := RunAgentDecisionSingulActionHandler(execution, completedDecision, agentOutput.ExecutionMode)
+	execDecision := completedDecision
+	resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions, completedDecision.Fields)
+	if refErr != nil {
+		completedDecision.RunDetails.Status = "FAILURE"
+		completedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
+		completedDecision.RunDetails.RawResponse = refErr.Error()
+		return completedDecision
+	}
+	execDecision.Fields = resolvedFields
+
+	rawResponse, debugUrl, resolvedAppName, categoryLabels, actionName, runError := RunAgentDecisionSingulActionHandler(execution, execDecision, agentOutput.ExecutionMode)
 	if len(resolvedAppName) > 0 {
 		completedDecision.Tool = resolvedAppName
 	}
@@ -2591,6 +2775,11 @@ func runAgentTools(ctx context.Context, execution WorkflowExecution, startNode A
 			decision.RunDetails.StartedAt = stepStartedAt
 
 			if requiresUserWait(decision) {
+				if decision.Action == "ask" || decision.Action == "question" {
+					if resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions[:decisionIndex], decision.Fields); refErr == nil {
+						decision.Fields = resolvedFields
+					}
+				}
 				decision.RunDetails.Status = "WAITING"
 			} else {
 				decision.ApprovalRequired = false
