@@ -1693,6 +1693,10 @@ func RunOpsAppUpload(apiKey string, orgId string) (AppHealth, error) {
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
 	client := &http.Client{Timeout: 180 * time.Second}
+	if project.Environment == "onprem" {
+		// This upload waits for the build and up to ten minutes of Swarm rollout.
+		client.Timeout = 15 * time.Minute
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		log.Printf("[ERROR] Failed sending request to app upload: %s", err)

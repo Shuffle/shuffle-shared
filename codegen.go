@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
-	dockerimage "github.com/docker/docker/api/types/image"
 	docker "github.com/docker/docker/client"
 	"gopkg.in/yaml.v2"
 
@@ -36,7 +35,7 @@ import (
 	//iocParser "github.com/Shuffle/indicator-parser/go/ioc"
 )
 
-var downloadedImages = []string{}
+var downloadedImages sync.Map
 var pythonAllowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 var pythonReplacements = map[string]string{
 	"[": "",
@@ -3994,7 +3993,12 @@ func HandlePut(swagger *openapi3.Swagger, api WorkflowApp, extraParameters []Wor
 }
 
 func GetAppRequirements() string {
-	return "requests==2.34.2\ncertifi>=2026.10.23\nurllib3==2.8.0\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==0.0.42"
+	requests, urllib3, sdk := "2.34.2", "2.8.0", "0.0.42"
+	if project.Environment == "onprem" {
+		// The published SDK used by self-hosted builds pins both HTTP dependencies.
+		requests, urllib3, sdk = "2.32.3", "2.3.0", "0.0.41"
+	}
+	return fmt.Sprintf("requests==%s\ncertifi>=2026.10.23\nurllib3==%s\nliquidpy==0.8.2\nMarkupSafe==3.0.2\nflask[async]==3.1.0\nfunctions-framework==3.10.2\npython-dateutil==2.9.0.post0\nPyJWT==2.10.1\ncryptography==44.0.2\nshufflepy==0.2.2\nshuffle-sdk==%s", requests, urllib3, sdk)
 }
 
 // Removes JSON values from the input
@@ -4293,7 +4297,9 @@ func DockerImageBuildTag(imageName, imageID string) (string, error) {
 }
 
 func DownloadDockerImageBackend(topClient *http.Client, imageName string) error {
-	return downloadDockerImageBackend(context.Background(), topClient, imageName, false, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	return downloadDockerImageBackend(ctx, topClient, imageName, false, "")
 }
 
 // RefreshDockerImageBackend bypasses the download cache and follows the save
@@ -4315,27 +4321,10 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 		return nil
 	}
 
-	var dwnImage sync.Mutex
-
-	// Remove from downloadedImages after 5 minutes for a redownload
-	if !force {
-		time.AfterFunc(time.Minute*5, func() {
-			dwnImage.Lock()
-			defer dwnImage.Unlock()
-
-			cleanedImages := downloadedImages[:0] // len=0 cap=same, ptr same
-			for _, img := range downloadedImages {
-				if img != imageName {
-					cleanedImages = append(cleanedImages, img)
-				}
-			}
-			downloadedImages = cleanedImages
-		})
-	}
-
-	if !force && ArrayContains(downloadedImages, imageName) && project.Environment == "worker" {
-		log.Printf("[DEBUG] Image %s already downloaded - not re-downloading. This only applies to workers.", imageName)
-		return nil
+	if !force && project.Environment == "worker" {
+		if _, ok := downloadedImages.Load(imageName); ok {
+			return nil
+		}
 	}
 
 	baseUrl := os.Getenv("BASE_URL")
@@ -4357,9 +4346,9 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 		//log.Printf("[DEBUG] Downloading image as POST request WITHOUT redirects due to not being cloud")
 	}
 
-	// Set request timeout to 5 min (max)
+	// Respect an explicit shorter deadline.
 	requestClient := *topClient
-	if !force || requestClient.Timeout == 0 || requestClient.Timeout > time.Minute*10 {
+	if requestClient.Timeout == 0 || requestClient.Timeout > time.Minute*10 {
 		requestClient.Timeout = time.Minute * 10
 	}
 	topClient = &requestClient
@@ -4600,56 +4589,15 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 		return errors.New(fmt.Sprintf("Failed to get image - status code %d", newresp.StatusCode))
 	}
 
-	newImageName := strings.Replace(imageName, "/", "_", -1)
-	newFileName := newImageName + ".tar"
-
-	var tar *os.File
-	if force {
-		tar, err = os.CreateTemp("", "shuffle-image-refresh-*.tar")
-	} else {
-		tar, err = os.Create(newFileName)
-	}
-	if err != nil {
-		log.Printf("[WARNING] Failed creating file: %s", err)
-		return err
-	}
-	if force {
-		newFileName = tar.Name()
-		defer os.Remove(newFileName)
-	}
-
-	defer tar.Close()
-	_, err = io.Copy(tar, newresp.Body)
-	if err != nil {
-		log.Printf("[ERROR] Failed response body copying for file %s: %s", newFileName, err)
-		return err
-	}
-
-	tar.Seek(0, 0)
 	dockercli, err := docker.NewEnvClient()
 	if err != nil {
 		log.Printf("[ERROR] Unable to create docker client (3): %s", err)
 		return err
 	}
 
-	//log.Printf("[DEBUG] Starting to load zip file for image %s. This is a background process and may take a while.", imageName)
-	//imageLoadResponse, err := dockercli.ImageLoad(context.Background(), tar, true)
 	defer dockercli.Close()
-
-	// Snapshot of what exists BEFORE the load, so we can find what the archive
-	// actually added. Private/generated apps are stored keyed by app ID, not by
-	// version, so the loaded image rarely carries the name we asked for.
-	preloadImages := map[string]bool{}
-	if existing, listErr := dockercli.ImageList(ctx, dockerimage.ListOptions{All: true}); listErr != nil {
-		log.Printf("[WARNING] Failed listing images before load of %s (continuing): %s", imageName, listErr)
-	} else {
-		for _, item := range existing {
-			preloadImages[item.ID] = true
-		}
-	}
-
-	//imageLoadResponse, err := dockercli.ImageLoad(context.Background(), tar)
-	imageLoadResponse, err := dockercli.ImageLoad(ctx, tar)
+	// Each load consumes its own HTTP body, even when two Workers request the same tag.
+	imageLoadResponse, err := dockercli.ImageLoad(ctx, newresp.Body)
 	if err != nil {
 		log.Printf("[ERROR] Failed loading docker images: %s", err)
 		return err
@@ -4663,14 +4611,12 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 		return err
 	}
 
-	if strings.Contains(string(body), "no such file") {
-		return errors.New(string(body))
-	}
-
-	os.Remove(newFileName)
-	if strings.Contains(strings.ToLower(string(body)), "error") {
-		log.Printf("[ERROR] Error loading image %s: %s", imageName, string(body))
-		return errors.New(string(body))
+	tagSource, err := loadedImageReference(body, imageName, func(ref string) (string, error) {
+		img, _, err := dockercli.ImageInspectWithRaw(ctx, ref)
+		return img.ID, err
+	})
+	if err != nil {
+		return fmt.Errorf("load %s: %w", imageName, err)
 	}
 	if force {
 		// Concurrent downloads can add unrelated images. Never choose a new image
@@ -4681,64 +4627,8 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 		return dockercli.ImageTag(ctx, expectedImageID, imageName)
 	}
 
-	baseTag := strings.Split(imageName, ":")
-	if len(baseTag) > 1 {
-		tag := baseTag[1]
-		//log.Printf("[DEBUG] Creating tag copies of downloaded containers from tag %s", tag)
-
-		// Find the image the archive just added. We can't assume it is already
-		// tagged as imageName: private apps are saved with a <name>_<appid> tag,
-		// while the worker looks the image up by <name>_<version>.
-		tagSource := imageName
-		if postload, listErr := dockercli.ImageList(ctx, dockerimage.ListOptions{All: true}); listErr != nil {
-			log.Printf("[WARNING] Failed listing images after load of %s (using requested name): %s", imageName, listErr)
-		} else {
-			for _, item := range postload {
-				if preloadImages[item.ID] {
-					continue
-				}
-
-				// Prefer an existing tag so the retag survives a shared layer ID
-				tagSource = item.ID
-				for _, repoTag := range item.RepoTags {
-					if !strings.Contains(repoTag, "<none>") {
-						tagSource = repoTag
-						break
-					}
-				}
-
-				break
-			}
-
-			// The archive may hold an image the host already has, in which case
-			// nothing new shows up above. Fall back to any local image carrying
-			// the same tag suffix, so we still have something to retag from.
-			if tagSource == imageName && !imageExistsLocally(postload, imageName) {
-				for _, item := range postload {
-					for _, repoTag := range item.RepoTags {
-						if strings.Contains(repoTag, "<none>") {
-							continue
-						}
-
-						repoSplit := strings.Split(repoTag, ":")
-						if len(repoSplit) < 2 {
-							continue
-						}
-
-						repoTagSuffix := repoSplit[len(repoSplit)-1]
-						if repoTagSuffix == tag || isSameAppOtherIdTag(tag, repoTagSuffix) {
-							tagSource = repoTag
-							break
-						}
-					}
-
-					if tagSource != imageName {
-						break
-					}
-				}
-			}
-		}
-
+	if separator := strings.LastIndex(imageName, ":"); separator > strings.LastIndex(imageName, "/") {
+		tag := imageName[separator+1:]
 		if tagSource != imageName {
 			log.Printf("[DEBUG] Loaded image is '%s', retagging it as '%s'", tagSource, imageName)
 			if tagErr := dockercli.ImageTag(ctx, tagSource, imageName); tagErr != nil {
@@ -4756,15 +4646,12 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 			log.Printf("[WARNING] Failed tagging %s as registry.hub.docker.com/frikky/shuffle:%s: %s", tagSource, tag, tagErr)
 		}
 
-		downloadedImages = append(downloadedImages, fmt.Sprintf("frikky/shuffle:%s", tag))
-		downloadedImages = append(downloadedImages, fmt.Sprintf("registry.hub.docker.com/frikky/shuffle:%s", tag))
-
 	}
 
-	// Only marked as downloaded once the image is loaded AND tagged as imageName,
-	// so a failure earlier on doesn't make later retries short-circuit.
-	if !ArrayContains(downloadedImages, imageName) {
-		downloadedImages = append(downloadedImages, imageName)
+	if project.Environment == "worker" {
+		stamp := time.Now()
+		downloadedImages.Store(imageName, stamp)
+		time.AfterFunc(5*time.Minute, func() { downloadedImages.CompareAndDelete(imageName, stamp) })
 	}
 
 	//log.Printf("[INFO] Successfully loaded image %s: %s", imageName, string(body))
@@ -4772,49 +4659,64 @@ func downloadDockerImageBackend(ctx context.Context, topClient *http.Client, ima
 	return nil
 }
 
-// isSameAppOtherIdTag reports whether candidate is the same app as wanted, but
-// tagged with an app ID instead of a version. Private apps are stored as
-// <appname>_<appid>, while the worker asks for <appname>_<appversion>, so an
-// earlier download can leave the image on the host under a name we never look
-// for. Only a 32 character hex suffix counts, to avoid matching another version
-// of the same app.
-func isSameAppOtherIdTag(wanted, candidate string) bool {
-	cut := strings.LastIndex(wanted, "_")
-	if cut < 1 {
-		return false
-	}
-
-	prefix := wanted[:cut+1]
-	if !strings.HasPrefix(candidate, prefix) {
-		return false
-	}
-
-	suffix := candidate[len(prefix):]
-	if len(suffix) != 32 {
-		return false
-	}
-
-	for _, char := range suffix {
-		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
-			return false
+// Use this archive's load report, never another concurrent load's daemon-wide image list.
+func loadedImageReference(body []byte, requested string, imageID func(string) (string, error)) (string, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	refs := map[string]bool{}
+	for {
+		var event struct {
+			Stream      string
+			Error       string
+			ErrorDetail struct{ Message string }
 		}
-	}
-
-	return true
-}
-
-// imageExistsLocally reports whether any of the listed images already carries
-// the exact reference we want, meaning no retag is needed.
-func imageExistsLocally(images []dockerimage.Summary, reference string) bool {
-	for _, item := range images {
-		for _, repoTag := range item.RepoTags {
-			if repoTag == reference {
-				return true
+		if err := decoder.Decode(&event); err != nil {
+			if err != io.EOF {
+				return "", err
 			}
+			break
+		}
+		if event.Error != "" {
+			return "", errors.New(event.Error)
+		}
+		if event.ErrorDetail.Message != "" {
+			return "", errors.New(event.ErrorDetail.Message)
+		}
+		for _, line := range strings.Split(event.Stream, "\n") {
+			if strings.HasPrefix(line, "Error unpacking image ") {
+				return "", errors.New(line)
+			}
+			ref, ok := strings.CutPrefix(line, "Loaded image: ")
+			if !ok {
+				ref, ok = strings.CutPrefix(line, "Loaded image ID: ")
+			}
+			ref = strings.TrimSpace(ref)
+			if !ok || ref == "" {
+				continue
+			}
+			refs[ref] = true
 		}
 	}
-
-	return false
+	if refs[requested] {
+		return requested, nil
+	}
+	source := ""
+	for ref := range refs {
+		if len(refs) == 1 {
+			return ref, nil
+		}
+		id, err := imageID(ref)
+		if err != nil {
+			return "", err
+		}
+		if id == "" || (source != "" && id != source) {
+			return "", fmt.Errorf("Docker loaded multiple distinct images without the requested tag %s", requested)
+		}
+		source = id
+	}
+	if source == "" {
+		return "", fmt.Errorf("Docker load did not identify a source for %s", requested)
+	}
+	return source, nil
 }
 
 func GetAppNameSplit(version DockerRequestCheck) (string, string, string, error) {

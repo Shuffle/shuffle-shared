@@ -28020,12 +28020,21 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 				return workflowExecution, ExecInfo{}, fmt.Sprintf("Bad authorization in get %s", referenceId), errors.New("Bad authorization key")
 			}
 
-			if len(start) == 0 {
-				// Just guessing~
+			if (len(start) == 0 || start[0] == "") && request.URL.Query().Get("decision_id") == "" {
+				if sourceNode := request.URL.Query().Get("source_node"); sourceNode != "" {
+					start = []string{sourceNode}
+				}
+			}
+
+			if len(start) == 0 || start[0] == "" {
+				start = nil
 				for _, trigger := range workflow.Triggers {
 					if trigger.AppName == "User Input" {
+						if len(start) > 0 {
+							err := errors.New("Multiple user input nodes found; specify start or source_node when answering")
+							return workflowExecution, ExecInfo{}, err.Error(), err
+						}
 						start = []string{trigger.ID}
-						break
 					}
 				}
 			}
@@ -34168,6 +34177,47 @@ func isNoProxyHost(noProxy, inputHost string) bool {
 	return false
 }
 
+var httpCARoots struct {
+	sync.Mutex
+	dir     string
+	expires time.Time
+	pool    *x509.CertPool
+}
+
+// Recheck on the first client after expiry so rotations don't require a restart.
+func customHTTPRoots(dir string, now time.Time) *x509.CertPool {
+	httpCARoots.Lock()
+	defer httpCARoots.Unlock()
+	if dir == httpCARoots.dir && now.Before(httpCARoots.expires) {
+		return httpCARoots.pool.Clone()
+	}
+	pool, _ := x509.SystemCertPool()
+	if pool == nil {
+		pool = x509.NewCertPool()
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		log.Printf("[WARNING] Cannot read CA directory %s: %v", dir, err)
+	}
+	count := 0
+	for _, file := range files {
+		if file.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, file.Name()))
+		if err != nil {
+			log.Printf("[WARNING] Cannot read CA file %s: %v", file.Name(), err)
+		} else if pool.AppendCertsFromPEM(data) {
+			count++
+		}
+	}
+	if dir != httpCARoots.dir || httpCARoots.pool == nil || !pool.Equal(httpCARoots.pool) {
+		log.Printf("[INFO] Loaded %d custom HTTP CA files from %s", count, dir)
+	}
+	httpCARoots.dir, httpCARoots.expires, httpCARoots.pool = dir, now.Add(time.Minute), pool
+	return pool.Clone()
+}
+
 func GetExternalClient(baseUrl string) *http.Client {
 	// Look for internal proxy instead
 	// in case apps need a different one: https://jamboard.google.com/d/1KNr4JJXmTcH44r5j_5goQYinIe52lWzW-12Ii_joi-w/viewer?mtt=9r8nrqpnbz6z&f=0
@@ -34243,37 +34293,8 @@ func GetExternalClient(baseUrl string) *http.Client {
 		InsecureSkipVerify: skipSSLVerify,
 	}
 
-	if project.Environment != "cloud" {
-		rootCAs, _ := x509.SystemCertPool()
-		if rootCAs == nil {
-			rootCAs = x509.NewCertPool()
-		}
-
-		certDir := "/certs/"
-		if os.Getenv("SHUFFLE_CERT_DIR") != "" {
-			certDir = os.Getenv("SHUFFLE_CERT_DIR")
-
-			log.Printf("[INFO] Reading self signed certificates from custom dir '%s'", certDir)
-		}
-
-		files, err := os.ReadDir(certDir)
-		if err == nil && os.Getenv("SHUFFLE_CERT_DIR") != "" {
-			for _, file := range files {
-				if !file.IsDir() {
-					certPath := filepath.Join(certDir, file.Name())
-					caCert, err := os.ReadFile(certPath)
-					if err != nil {
-						log.Printf("[ERROR] Error reading the certificate %s: %s", file.Name(), err)
-					} else {
-						if ok := rootCAs.AppendCertsFromPEM(caCert); ok {
-							log.Printf("[INFO] Successfully appended certificate: %s", file.Name())
-						}
-					}
-				}
-			}
-
-			transport.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
-		}
+	if certDir := os.Getenv("SHUFFLE_CERT_DIR"); project.Environment != "cloud" && certDir != "" {
+		transport.TLSClientConfig = &tls.Config{RootCAs: customHTTPRoots(certDir, time.Now())}
 	}
 
 	if (len(httpProxy) > 0 || len(httpsProxy) > 0) && (strings.ToLower(httpProxy) != "noproxy" || strings.ToLower(httpsProxy) != "noproxy") {

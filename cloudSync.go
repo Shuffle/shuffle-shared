@@ -1738,12 +1738,12 @@ func ActivateWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	ctx := GetContext(request)
-	location := strings.Split(request.URL.String(), "/")
+	location := strings.Split(request.URL.Path, "/")
 	var appId string
 	activate := true
 	shouldDistributeToLocation := false
 	if location[1] == "api" {
-		if len(location) <= 4 {
+		if len(location) <= 5 {
 			resp.WriteHeader(401)
 			resp.Write([]byte(`{"success": false}`))
 			return
@@ -1956,10 +1956,15 @@ func ActivateWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 
 	org := &Org{}
 	added := false
-	if app.Sharing || app.Public || !activate || distributingApp {
+	localPythonApp := project.Environment == "onprem" && app.Downloaded && !app.Generated && app.ReferenceOrg != "" && app.ReferenceOrg == user.ActiveOrg.Id
+	if app.Sharing || app.Public || !activate || distributingApp || localPythonApp {
 		org, err = GetOrg(ctx, user.ActiveOrg.Id)
+		if err != nil && project.Environment == "onprem" {
+			http.Error(resp, `{"success":false,"reason":"Could not load organization"}`, http.StatusInternalServerError)
+			return
+		}
 		if err == nil {
-			if len(org.ActiveApps) > 150 {
+			if len(org.ActiveApps) > 150 && project.Environment != "onprem" {
 				// No reason for it to be this big. Arbitrarily reducing.
 				same := []string{}
 				samecnt := 0
@@ -2008,6 +2013,10 @@ func ActivateWorkflowApp(resp http.ResponseWriter, request *http.Request) {
 				err = SetOrg(ctx, *org, org.Id)
 				if err != nil {
 					log.Printf("[WARNING] Failed setting org when autoadding apps on save: %s", err)
+					if project.Environment == "onprem" {
+						http.Error(resp, `{"success":false,"reason":"Could not save organization"}`, http.StatusInternalServerError)
+						return
+					}
 				} else {
 					addRemove := "Added"
 					if !activate {
