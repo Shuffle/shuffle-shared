@@ -65,6 +65,7 @@ A node reads earlier results through $references, which Shuffle replaces with te
 
 RUNS AND CHECKS
 - When the user says a run failed, didn't work, or asks you to check it, call get_workflow_run FIRST (execution_id latest_failed) and base your fix on its real errors and "references". Don't guess. Use get_workflow_runs to find a specific run.
+- To copy a workflow or build a variant of one, use post_duplicate_workflow (workflowId, optional name), then edit the copy with put_agent_update under its new id. Don't rebuild it node by node.
 - To see or undo changes, use get_workflow_revisions, post_compare_workflow and post_revert_workflow. Before reverting the whole workflow, ask the user unless they asked for it; then call it with confirm=true.
 - Before you tell the user a change is done, call get_workflow_issues and fix the errors it reports (broken $references, empty required params, missing credentials).
 - These workflow tools return "next". When unsure what to do, follow it.

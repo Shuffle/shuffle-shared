@@ -3086,6 +3086,13 @@ func isAgentDecisionApproved(decision AgentDecision) bool {
 	return false
 }
 
+// Sent back to the model when it calls an app without saying which action
+func missingActionReason(tool string) string {
+	reason := fmt.Sprintf("Nothing was run: the call to '%s' had no action. Call it again with the action name in \"action\" (from get_action or search_actions), e.g. execute_python for Shuffle Tools.", tool)
+	marshalled, _ := json.Marshal(map[string]interface{}{"success": false, "reason": reason})
+	return string(marshalled)
+}
+
 // True if an app lookup (search_actions or get_action) in this run returned the
 // tool as authenticated, or as needing no authentication.
 func isToolReadyFromBuilderLookup(agentOutput AgentOutput, tool string) bool {
@@ -3258,7 +3265,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 
 		// Covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go
 		approval := builderApproval{Mode: "run"}
-		if toolAllowed && decision.Category == "singul" {
+		if toolAllowed && decision.Category == "singul" && len(decision.Action) > 0 {
 			approval = evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
 			decision.RunDetails.ApprovalScope = approval.Scope
 			decision.RunDetails.ApprovalCovers = approval.Covers
@@ -3270,6 +3277,9 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			if debug {
 				log.Printf("[WARNING][%s] AI Agent blocked disallowed tool '%s' for decision %s. Allowed tools: %s", execution.ExecutionId, decision.Tool, decision.RunDetails.Id, strings.Join(allowedTools, ", "))
 			}
+		} else if len(decision.Action) == 0 {
+			decision.RunDetails.Status = "FAILURE"
+			decision.RunDetails.RawResponse = missingActionReason(decision.Tool)
 		} else if addedNodes := countBuilderActionNodesAdded(decision); isBuilderAppTool(decision.Tool) && addedNodes > 1 {
 			// One action node per update, so each node is tested on real data before the next is built
 			decision.RunDetails.Status = "FAILURE"
@@ -3339,7 +3349,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			} else {
 				decision.RunDetails.Status = "FINISHED"
 
-				if isBuilderAppTool(decision.Tool) && strings.Contains(strings.ToLower(decision.Action), "create_workflow") {
+				if action := strings.ToLower(decision.Action); isBuilderAppTool(decision.Tool) && (strings.Contains(action, "create_workflow") || strings.Contains(action, "duplicate_workflow")) {
 					linkBuilderRunToCreatedWorkflow(ctx, execution.ExecutionId, decision.RunDetails.RawResponse)
 				}
 			}

@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/frikky/kin-openapi/openapi3"
 	cache "github.com/patrickmn/go-cache"
 	uuid "github.com/satori/go.uuid"
 	"google.golang.org/api/option"
@@ -5042,5 +5043,106 @@ func TestLowercaseNodeReferences(t *testing.T) {
 	want := `{"label":"Create Page","params":{"id":"$find_invite_emails.body.messages.#0.id","other":"$Unknown_Var","next":"$create_page.body.Items"}}`
 	if string(ops[0].Data) != want {
 		t.Fatalf("got %s", ops[0].Data)
+	}
+}
+
+// ---- Agent decisions without an action ----
+
+func TestMissingActionReason(t *testing.T) {
+	parsed := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(missingActionReason(`Shuffle "Tools"`)), &parsed); err != nil {
+		t.Fatalf("reason is not valid JSON: %v", err)
+	}
+	if parsed["success"] != false || !strings.Contains(parsed["reason"].(string), `Shuffle "Tools"`) {
+		t.Fatalf("unexpected reason: %v", parsed)
+	}
+}
+
+// ---- Duplicating a workflow ----
+
+func TestResetDuplicatedWorkflow(t *testing.T) {
+	oldId := "11111111-1111-1111-1111-111111111111"
+	workflow := &Workflow{
+		Triggers: []Trigger{{
+			ID:     oldId,
+			Status: "running",
+			Parameters: []WorkflowAppActionParameter{
+				{Name: "url", Value: "https://shuffler.io/api/v1/hooks/webhook_" + oldId},
+				{Name: "tmp", Value: "webhook_" + oldId},
+			},
+		}},
+		Branches:           []Branch{{SourceID: oldId, DestinationID: "action-1"}},
+		ChildWorkflowIds:   []string{"child"},
+		SuborgDistribution: []string{"suborg"},
+	}
+
+	resetDuplicatedWorkflow(workflow)
+
+	trigger := workflow.Triggers[0]
+	if trigger.ID == oldId || len(trigger.ID) != 36 || trigger.Status != "uninitialized" {
+		t.Fatalf("trigger not reset: %+v", trigger)
+	}
+	for _, param := range trigger.Parameters {
+		if strings.Contains(param.Value, oldId) || !strings.Contains(param.Value, trigger.ID) {
+			t.Fatalf("param %s still points at the old trigger: %s", param.Name, param.Value)
+		}
+	}
+	if workflow.Branches[0].SourceID != trigger.ID || workflow.Branches[0].DestinationID != "action-1" {
+		t.Fatalf("branch not moved to the new trigger: %+v", workflow.Branches[0])
+	}
+	if len(workflow.ChildWorkflowIds) != 0 || len(workflow.SuborgDistribution) != 0 {
+		t.Fatalf("suborg links copied: %+v %+v", workflow.ChildWorkflowIds, workflow.SuborgDistribution)
+	}
+}
+
+// ---- Builder request bodies from separate fields ----
+
+func TestBodyFromSeparateFields(t *testing.T) {
+	createOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "minimal", In: "query", Example: "true"}},
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"name":"${name}","description":"${description}"}`}},
+	}}
+	updateOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"workflow_id": "${workflow_id}", "operations": []}`}},
+	}}
+
+	checks := []struct {
+		name   string
+		op     *openapi3.Operation
+		fields map[string]string
+		want   string
+	}{
+		{"create from name and description", createOp, map[string]string{"name": "Copy $x", "description": "d", "minimal": "true"}, `{"description":"d","name":"Copy $x"}`},
+		{"operations stay a JSON array", updateOp, map[string]string{"workflowid": "abc", "operations": `[{"op":"save_workflow"}]`}, `{"operations":[{"op":"save_workflow"}],"workflow_id":"abc"}`},
+		{"nothing matching gives no body", createOp, map[string]string{"other": "x"}, ""},
+		{"no JSON example gives no body", &openapi3.Operation{Parameters: openapi3.Parameters{{Value: &openapi3.Parameter{Name: "body", In: "body", Example: "1.2.3.4"}}}}, map[string]string{"name": "x"}, ""},
+	}
+	for _, check := range checks {
+		if got := bodyFromSeparateFields(check.op, check.fields); got != check.want {
+			t.Errorf("%s: got %s, want %s", check.name, got, check.want)
+		}
+	}
+
+	if request, ok := buildInternalAppRequest("/api/v1/workflows", "post", createOp, map[string]string{"body": `{"name":"kept"}`, "name": "ignored"}); !ok || string(request.Body) != `{"name":"kept"}` {
+		t.Errorf("a sent body must be used as is, got %s", request.Body)
+	}
+}
+
+// Unified MCP read/write take environment and auth_id, for hybrid (cloud + on-prem Orborus) setups
+func TestUnifiedMCPRunTarget(t *testing.T) {
+	for _, tool := range unifiedMCPTools() {
+		if tool.Name != "read" && tool.Name != "write" {
+			continue
+		}
+		for _, key := range []string{"environment", "auth_id", "arguments"} {
+			if _, ok := tool.InputSchema.Properties[key]; !ok {
+				t.Errorf("%s is missing %s", tool.Name, key)
+			}
+		}
+	}
+
+	// No environment = the org default, without a lookup
+	if env, reason := resolveUnifiedMCPEnvironment(context.Background(), "org", ""); env != "" || reason != "" {
+		t.Errorf("empty environment: got %q, %q", env, reason)
 	}
 }

@@ -11933,7 +11933,9 @@ data_filter:
 			// Send a Singul job.
 			// Which do we use:
 			// 1. Local Singul
-			if decision.Action == "" {
+			// An app call without an action still goes to RunAgentDecisionAction, which fails it with a reason
+			// the model sees, so the agent can retry instead of the run ending
+			if decision.Action == "" && len(decision.Tool) == 0 {
 				log.Printf("[ERROR] AI Agent: No action found in AI agent decision: %#v", decision)
 				continue
 			}
@@ -11965,7 +11967,7 @@ data_filter:
 
 			// The backend decides from the step's scope, never the model (see Builder approvals).
 			// A refused step is failed with a reason in RunAgentDecisionAction.
-			if decision.Category == "singul" {
+			if decision.Category == "singul" && len(decision.Action) > 0 {
 				approval := evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
 				decision.ApprovalRequired = approval.Mode == "ask"
 				decision.RunDetails.ApprovalScope = approval.Scope
