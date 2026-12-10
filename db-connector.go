@@ -15342,7 +15342,10 @@ func upsertOrgCacheKeysInListCache(ctx context.Context, orgId string, category s
 			if len(suborg) == 0 || suborg == orgId {
 				continue
 			}
-			evictDistributedDatastoreKey(ctx, suborg, k.Key, category)
+			id := datastoreLookupID(suborg+"_"+k.Key, category)
+			if err := DeleteCache(ctx, "org_cache_"+id); err != nil && !errors.Is(err, gomemcache.ErrCacheMiss) {
+				log.Printf("[WARNING] Failed evicting distributed datastore key for org %s: %v", suborg, err)
+			}
 			subCopy := k
 			subCopy.PublicAuthorization = ""
 			subCopy.SuborgDistribution = []string{suborg}
@@ -16724,26 +16727,12 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 }
 
 func datastoreLookupID(id, normalizedCategory string) string {
-	if len(normalizedCategory) > 0 {
-		// FIXME: If they key itself is 'test_protected' and category
-		// is 'protected' this breaks... Keeping it for now.
-		if !strings.HasSuffix(id, fmt.Sprintf("_%s", normalizedCategory)) {
-			id = fmt.Sprintf("%s_%s", id, normalizedCategory)
-		}
+	// Some callers already include the category suffix in the ID.
+	if normalizedCategory != "" && !strings.HasSuffix(id, "_"+normalizedCategory) {
+		id += "_" + normalizedCategory
 	}
-
 	id = url.QueryEscape(id)
-	if len(id) > 127 {
-		id = id[0:127]
-	}
-	return id
-}
-
-func evictDistributedDatastoreKey(ctx context.Context, orgID, key, category string) {
-	id := datastoreLookupID(orgID+"_"+key, normalizeOrgCacheCategory(category))
-	if err := DeleteCache(ctx, "org_cache_"+id); err != nil && !errors.Is(err, gomemcache.ErrCacheMiss) {
-		log.Printf("[WARNING] Failed evicting distributed datastore key for org %s: %v", orgID, err)
-	}
+	return id[:min(len(id), 127)]
 }
 
 func evictRemovedDatastoreRecipients(ctx context.Context, key CacheKeyData, previous []string) {
@@ -16754,7 +16743,10 @@ func evictRemovedDatastoreRecipients(ctx context.Context, key CacheKeyData, prev
 		if orgID == "" || orgID == key.OrgId || ArrayContains(key.SuborgDistribution, orgID) {
 			continue
 		}
-		evictDistributedDatastoreKey(ctx, orgID, key.Key, key.Category)
+		id := datastoreLookupID(orgID+"_"+key.Key, normalizeOrgCacheCategory(key.Category))
+		if err := DeleteCache(ctx, "org_cache_"+id); err != nil && !errors.Is(err, gomemcache.ErrCacheMiss) {
+			log.Printf("[WARNING] Failed evicting unshared datastore key for org %s: %v", orgID, err)
+		}
 		for _, target := range getOrgCacheListCacheKeys(orgID, key.Category) {
 			DeleteCache(ctx, target.key)
 		}

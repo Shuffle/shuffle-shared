@@ -767,19 +767,41 @@ func TestDistributedDatastoreKeyRefresh(t *testing.T) {
 	readChild := func(want string) {
 		t.Helper()
 		got, err := GetDatastoreKey(ctx, child+"_"+key.Key, "default")
-		if err != nil || got.Value != want {
-			t.Fatalf("child lookup: got %+v, err %v; want %q", got, err, want)
+		if err != nil {
+			t.Fatalf("child lookup: %v", err)
+		}
+		if got.Value != want {
+			t.Fatalf("child lookup: got %q, want %q", got.Value, want)
 		}
 	}
 	readChild("20")
-	key.Value = "21"
-	if err := SetDatastoreKey(ctx, key); err != nil {
-		t.Fatal(err)
+
+	// The async revision writer deletes this entry as its last operation on the fixture.
+	revisionKey := "datastore_category_revisions_" + datastoreTestOrg
+	requestCache.SetDefault(revisionKey, true)
+	body := fmt.Sprintf(`[{"key":%q,"value":"21"}]`, key.Key)
+	resp := requestDatastoreAPI(HandleSetDatastoreKey, http.MethodPost, "/api/v1/orgs/"+datastoreTestOrg+"/datastore", body)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("bulk update: HTTP %d: %s", resp.Code, resp.Body.String())
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, pending := requestCache.Get(revisionKey); !pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("bulk revision writer did not finish")
+		}
 	}
 	readChild("21")
 
-	body := fmt.Sprintf(`{"key":%q,"action":"suborg_distribute","selected_suborgs":[]}`, key.Key)
-	resp := requestDatastoreAPI(HandleCacheConfig, http.MethodPost, "/api/v1/orgs/"+datastoreTestOrg+"/cache_config", body)
+	key.Value = "22"
+	if err := SetDatastoreKey(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	readChild("22")
+
+	body = fmt.Sprintf(`{"key":%q,"action":"suborg_distribute","selected_suborgs":[]}`, key.Key)
+	resp = requestDatastoreAPI(HandleCacheConfig, http.MethodPost, "/api/v1/orgs/"+datastoreTestOrg+"/cache_config", body)
 	if resp.Code != http.StatusOK {
 		t.Fatalf("unshare: HTTP %d: %s", resp.Code, resp.Body.String())
 	}
