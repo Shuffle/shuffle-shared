@@ -2295,6 +2295,19 @@ func HandleSuborgScheduleRun(request *http.Request, workflow *Workflow) {
 	}
 }
 
+// The agent posts each decision result to its own backend's /api/v1/streams. Locally SHUFFLE_CLOUDRUN_URL
+// is a public tunnel (so apps can reach the backend), and going out and back through it made every
+// agent step wait on the tunnel: minutes of timeouts, then a duplicate in-process delivery.
+// When BASE_URL is this machine, use it for those calls to itself.
+func getAgentSelfUrl() string {
+	baseUrl := strings.TrimRight(os.Getenv("BASE_URL"), "/")
+	if strings.HasPrefix(baseUrl, "http://localhost") || strings.HasPrefix(baseUrl, "http://127.0.0.1") {
+		return baseUrl
+	}
+
+	return getBackendBaseUrl()
+}
+
 func getBackendBaseUrl() string {
 	backendUrl := ""
 	if len(os.Getenv("BASE_URL")) > 0 {
@@ -2322,8 +2335,8 @@ func getBackendBaseUrl() string {
 }
 
 // runAgentDecisionDirectAppCall bypasses Singul and runs the app directly.
-func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDecision) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
-	ctx := context.Background()
+// The user an agent's app lookups run as: the org's first user, or the workflow owner
+func getAgentOrgUser(ctx context.Context, execution WorkflowExecution) User {
 	var minUser User
 	org, err := GetOrg(ctx, execution.ExecutionOrg)
 	if err == nil && len(org.Users) > 0 {
@@ -2333,93 +2346,69 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 	}
 
 	minUser.ActiveOrg = OrgMini{Id: execution.ExecutionOrg}
-	var (
-		resolvedAppId   string
-		resolvedAppName = decision.Tool
-		//resolvedAuthId  string
-		resolvedApp     WorkflowApp
-	)
+	return minUser
+}
 
-	//startTime := time.Now()
-	cacheKey := fmt.Sprintf("agent_app_slug_%s_%s", execution.ExecutionOrg, strings.ToLower(decision.Tool))
+func agentToolMatchesApp(tool string, app WorkflowApp) bool {
+	toolLower := strings.ToLower(tool)
+	return strings.ToLower(app.Name) == toolLower || strings.ToLower(app.ID) == toolLower || strings.ReplaceAll(strings.ToLower(app.Name), " ", "") == strings.ReplaceAll(toolLower, "_", "")
+}
+
+// The installed app a decision's tool names: cache, then the org's apps, then search, then by name
+func resolveAgentDecisionApp(ctx context.Context, execution WorkflowExecution, minUser User, tool string) (WorkflowApp, bool) {
+	cacheKey := fmt.Sprintf("agent_app_slug_%s_%s", execution.ExecutionOrg, strings.ToLower(tool))
 
 	if project.CacheDb {
 		if cachedId, cacheErr := GetCache(ctx, cacheKey); cacheErr == nil {
-			resolvedAppId = string(cachedId.([]uint8))
-			if app, appErr := GetApp(ctx, resolvedAppId, minUser, false); appErr == nil {
-				resolvedApp = *app
-				resolvedAppName = app.Name
-				//log.Printf("[DEBUG][%s] DirectAppCall: Fast-resolved tool '%s' via cache -> ID: %s", execution.ExecutionId, decision.Tool, resolvedAppId)
-			} else {
-				resolvedAppId = "" // Cache hit but GetApp failed; fall through to full lookup
+			if app, appErr := GetApp(ctx, string(cachedId.([]uint8)), minUser, false); appErr == nil {
+				return *app, true
 			}
+			// Cache hit but GetApp failed; fall through to full lookup
 		}
 	}
 
-	if resolvedAppId == "" {
-		allApps, appsErr := GetPrioritizedApps(ctx, minUser)
-		if appsErr != nil {
-			//log.Printf("[WARNING][%s] DirectAppCall: Failed to list apps for name resolution: %s", execution.ExecutionId, appsErr)
-		} else {
-			toolLower := strings.ToLower(decision.Tool)
-			for _, app := range allApps {
-				if strings.ToLower(app.Name) != toolLower && strings.ToLower(app.ID) != toolLower && strings.ReplaceAll(strings.ToLower(app.Name), " ", "") != strings.ReplaceAll(toolLower, "_", "") {
-					continue
-				} 
-
-				resolvedAppId = app.ID
-				resolvedAppName = app.Name
-				resolvedApp = app
-				//log.Printf("[DEBUG][%s] DirectAppCall: Resolved tool '%s' -> App '%s' (ID: %s)", execution.ExecutionId, decision.Tool, app.Name, app.ID)
+	if allApps, appsErr := GetPrioritizedApps(ctx, minUser); appsErr == nil {
+		for _, app := range allApps {
+			if agentToolMatchesApp(tool, app) {
 				if project.CacheDb {
 					SetCache(ctx, cacheKey, []byte(app.ID), 3600)
 				}
-				break
+				return app, true
 			}
 		}
 	}
 
-	if resolvedAppId == "" && project.Environment == "cloud" {
-		algoliaApp, err := HandleAlgoliaAppSearch(ctx, decision.Tool)
-		if err == nil {
-
-			foundApp, err := GetApp(ctx, resolvedAppId, minUser, false)
-			if err == nil {
-				//log.Printf("[ERROR][%s] DirectAppCall: Failed to get app by ID '%s' from Algolia search result: %s", execution.ExecutionId, resolvedAppId, err)
-			} else {
-				resolvedAppId = algoliaApp.ObjectID
-				resolvedAppName = algoliaApp.Name
-
-				resolvedApp = *foundApp
+	if project.Environment == "cloud" {
+		if algoliaApp, err := HandleAlgoliaAppSearch(ctx, tool); err == nil && len(algoliaApp.ObjectID) > 0 {
+			if foundApp, err := GetApp(ctx, algoliaApp.ObjectID, minUser, false); err == nil {
+				return *foundApp, true
 			}
 		}
 	}
 
-	if resolvedAppId == "" {
-		foundApps, err := FindWorkflowAppByName(ctx, decision.Tool)
-		if err == nil {
-			toolLower := strings.ToLower(decision.Tool)
-			for _, app := range foundApps {
-				if strings.ToLower(app.Name) != toolLower && strings.ToLower(app.ID) != toolLower && strings.ReplaceAll(strings.ToLower(app.Name), " ", "") != strings.ReplaceAll(toolLower, "_", "") {
-					continue
-				} 
-
-				resolvedAppId = app.ID
-				resolvedAppName = app.Name
-				resolvedApp = app
-				//log.Printf("[DEBUG][%s] DirectAppCall: Resolved tool '%s' -> App '%s' (ID: %s)", execution.ExecutionId, decision.Tool, app.Name, app.ID)
+	if foundApps, err := FindWorkflowAppByName(ctx, tool); err == nil {
+		for _, app := range foundApps {
+			if agentToolMatchesApp(tool, app) {
 				if project.CacheDb {
 					SetCache(ctx, cacheKey, []byte(app.ID), 3600)
 				}
-
-				break
+				return app, true
 			}
 		}
 	}
 
-	if resolvedAppId == "" {
+	return WorkflowApp{}, false
+}
+
+func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDecision) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
+	ctx := context.Background()
+	minUser := getAgentOrgUser(ctx, execution)
+	resolvedApp, found := resolveAgentDecisionApp(ctx, execution, minUser, decision.Tool)
+	if !found {
 		return nil, "", decision.Tool, nil, "", fmt.Errorf("DirectAppCall: could not resolve tool '%s' to any installed app for org '%s'", decision.Tool, execution.ExecutionOrg)
 	}
+	resolvedAppId := resolvedApp.ID
+	resolvedAppName := resolvedApp.Name
 
 
 	/*
@@ -2465,21 +2454,49 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		foundEnv = execution.Workflow.Actions[0].Environment
 	}
 
-	action := Action{
-		AppID:            resolvedAppId,
-		AppName:          resolvedAppName,
-		Name:             decision.Action, // overwritten below if schema match found
-		//AuthenticationId: resolvedAuthId,
-		Parameters:       []WorkflowAppActionParameter{},
-		Environment:      foundEnv,
-
-		ExecutionDelay: selectedDelay,
-	}
-
+	action := buildDirectAppAction(ctx, resolvedApp, decision.Action, decision.Fields, foundEnv)
+	action.ExecutionDelay = selectedDelay
 	if selectedDelay > 0 {
 		action.SourceWorkflow = execution.Workflow.ID
 		action.SourceExecution = execution.ExecutionId
 	}
+
+	if len(decision.RunDetails.Id) > 0 {
+		action.Parameters = append(action.Parameters, WorkflowAppActionParameter{
+			Name:  decisionParameterName,
+			Value: decision.RunDetails.Id,
+		})
+	}
+
+	//if debug {
+	//	for _, p := range action.Parameters {
+	//		log.Printf("[DEBUG][%s] DirectAppCall: PARAMS: %s = %s", execution.ExecutionId, p.Name, p.Value)
+	//	}
+	//}
+
+	actionBytes, marshalErr := json.Marshal(action)
+	if marshalErr != nil {
+		return nil, "", resolvedAppName, nil, action.Name, fmt.Errorf("DirectAppCall: failed to marshal action: %s", marshalErr)
+	}
+
+	return sendDirectAppAction(execution, decision, resolvedAppId, resolvedAppName, action, actionBytes, foundEnv, selectedDelay)
+}
+
+// The app action a direct call runs: the schema's parameters with the caller's values on top, the spec's
+// headers resolved for OpenAPI apps, and the flag that skips result polling. Used by agents and MCP.
+var callerBlockedParams = map[string]bool{
+	"url": true, "apikey": true, "api_key": true, "access_token": true, "username_basic": true, "password_basic": true, "authorization": true,
+}
+
+func buildDirectAppAction(ctx context.Context, resolvedApp WorkflowApp, actionName string, fields []Valuereplace, environment string) Action {
+	action := Action{
+		AppID:      resolvedApp.ID,
+		AppName:    resolvedApp.Name,
+		Name:       actionName, // overwritten below if schema match found
+		Parameters: []WorkflowAppActionParameter{},
+		Environment: environment,
+	}
+	decision := AgentDecision{Action: actionName, Fields: fields}
 
 	decisionActionLower := strings.ToLower(decision.Action)
 	for _, appAction := range resolvedApp.Actions {
@@ -2503,6 +2520,17 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 
 	// Overlay values the agent has explicitly provided, matching by parameter name.
 	for _, field := range decision.Fields {
+		// The user's approval note, not an app parameter
+		if field.Key == "approve" {
+			continue
+		}
+
+		// OpenAPI apps: the base URL and credentials come from the app and the saved auth, never the caller,
+		// so a call can't be pointed at another host
+		if resolvedApp.Generated && callerBlockedParams[strings.ToLower(strings.TrimSpace(field.Key))] {
+			continue
+		}
+
 		val := field.Value
 		if len(field.Answer) > 0 {
 			val = field.Answer
@@ -2526,31 +2554,65 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 	}
 
 
+	// OpenAPI apps: send the spec's headers with resolved defaults (e.g. Notion-Version), the agent's own
+	// headers text, and any header the agent set by name. Without this, unfilled spec placeholders are sent.
+	if resolvedApp.Generated {
+		if entry := findCatalogEntry(getAppActionCatalog(ctx, resolvedApp), action.Name); entry != nil && len(entry.Headers) > 0 {
+			agentText := ""
+			for _, field := range decision.Fields {
+				if strings.EqualFold(field.Key, "headers") {
+					agentText = field.Value
+				}
+			}
+
+			agentNamed := map[string]string{}
+			storedValue := ""
+			kept := []WorkflowAppActionParameter{}
+			headersIndex := -1
+			for _, param := range action.Parameters {
+				isHeader := false
+				for _, header := range entry.Headers {
+					if catalogKey(header.Name) == catalogKey(param.Name) {
+						if len(strings.TrimSpace(param.Value)) > 0 {
+							agentNamed[header.Name] = strings.TrimSpace(param.Value)
+						}
+						isHeader = true
+						break
+					}
+				}
+				if isHeader {
+					continue
+				}
+				if strings.EqualFold(param.Name, "headers") {
+					if len(agentText) == 0 {
+						storedValue = param.Value
+					}
+					headersIndex = len(kept)
+				}
+				kept = append(kept, param)
+			}
+
+			headersValue := composeCatalogHeaders(entry, storedValue, agentText, agentNamed)
+			if headersIndex >= 0 {
+				kept[headersIndex].Value = headersValue
+			} else {
+				kept = append(kept, WorkflowAppActionParameter{Name: "headers", Value: headersValue})
+			}
+			action.Parameters = kept
+		}
+	}
+
 	// Signal HandleRetValidation to skip the 30-second polling timeout.
 	action.Parameters = append(action.Parameters, WorkflowAppActionParameter{
 		Name:  "agent_bypass_validation",
 		Value: "true",
 	})
 
-	if len(decision.RunDetails.Id) > 0 { 
-		action.Parameters = append(action.Parameters, WorkflowAppActionParameter{
-			Name:  decisionParameterName,
-			Value: decision.RunDetails.Id,
-		})
-	}
+	return action
+}
 
-	//if debug { 
-	//	for _, p := range action.Parameters {
-	//		log.Printf("[DEBUG][%s] DirectAppCall: PARAMS: %s = %s", execution.ExecutionId, p.Name, p.Value)
-	//	}
-	//}
-
-	actionBytes, marshalErr := json.Marshal(action)
-	if marshalErr != nil {
-		return nil, "", resolvedAppName, nil, action.Name, fmt.Errorf("DirectAppCall: failed to marshal action: %s", marshalErr)
-	}
-
-
+// Sends an agent's direct app call to /api/v1/apps/{id}/run with the agent run's auth
+func sendDirectAppAction(execution WorkflowExecution, decision AgentDecision, resolvedAppId, resolvedAppName string, action Action, actionBytes []byte, foundEnv string, selectedDelay int64) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
 	baseURL := getBackendBaseUrl()
 
 	toolTimeout := 30
@@ -2599,6 +2661,12 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		//	log.Printf("[ERROR][%s] DirectAppCall: HTTP call failed: %s", execution.ExecutionId, doErr)
 		//}
 
+		// A timeout usually means the app ran but its result went to another backend (the cloud function
+		// callback URL). Say so, so the agent doesn't retry blindly and the user knows what to check.
+		if errors.Is(doErr, context.DeadlineExceeded) || strings.Contains(doErr.Error(), "Client.Timeout") {
+			return nil, "", resolvedAppName, nil, action.Name, fmt.Errorf("No result came back from the %s app within %s. The app may have run, but its result was not delivered to this backend (%s). Retrying will not help until that is fixed: for local backends, set SHUFFLE_CLOUDRUN_URL to a public URL (e.g. ngrok) for this backend. Raw error: %s", resolvedAppName, timeout, baseURL, doErr)
+		}
+
 		return nil, "", resolvedAppName, nil, action.Name, doErr
 	}
 
@@ -2614,16 +2682,33 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 
 	debugUrl = resp.Header.Get("X-Debug-Url")
 	if resp.StatusCode >= 400 {
-		log.Printf("[ERROR][%s] DirectAppCall: executeSingleAction returned HTTP %d: %s", execution.ExecutionId, resp.StatusCode, string(respBody))
-		return nil, debugUrl, resolvedAppName, nil, action.Name, fmt.Errorf("DirectAppCall: executeSingleAction returned HTTP %d", resp.StatusCode)
+		log.Printf("[ERROR][%s] DirectAppCall: %s returned HTTP %d: %s", execution.ExecutionId, baseURL, resp.StatusCode, string(respBody))
+
+		// The agent and the user only see this error, so say where it came from and what it means
+		body := strings.TrimSpace(string(respBody))
+		if len(body) > 500 {
+			body = body[:500] + "..."
+		}
+		reason := fmt.Sprintf("Shuffle backend %s returned HTTP %d before the %s app was called: %s", baseURL, resp.StatusCode, resolvedAppName, body)
+		if strings.Contains(body, "execution mapping") || strings.Contains(body, "doesn't exist") {
+			reason += fmt.Sprintf(". That backend could not find this agent run, so this is NOT a %s credentials problem. Check that BASE_URL points to the backend running this agent.", resolvedAppName)
+		}
+		return nil, debugUrl, resolvedAppName, nil, action.Name, errors.New(reason)
 	}
 
+	result, err := parseDirectAppResult(respBody, execution.ExecutionOrg, resolvedAppId, action.Name)
+	return result, debugUrl, resolvedAppName, []string{}, action.Name, err
+}
+
+// The app's result from a /api/v1/apps/{id}/run response: the full value when it was stored as a file,
+// with a resource link when the action declares one. Falls back to the raw body.
+func parseDirectAppResult(respBody []byte, orgId, resolvedAppId, actionName string) ([]byte, error) {
 	var singleResult SingleResult
 	if jsonErr := json.Unmarshal(respBody, &singleResult); jsonErr == nil {
 		if strings.Contains(singleResult.Result, "Result too large to handle") {
 			subExec := WorkflowExecution{
 				ExecutionId:  singleResult.ExecutionId,
-				ExecutionOrg: execution.ExecutionOrg,
+				ExecutionOrg: orgId,
 			}
 			dummyRes := ActionResult{
 				Result: singleResult.Result,
@@ -2635,35 +2720,17 @@ func runAgentDecisionDirectAppCall(execution WorkflowExecution, decision AgentDe
 		}
 
 		if len(singleResult.Result) > 0 {
-			status := "SUCCESS"
-			if !singleResult.Success {
-				status = "FAILURE"
-			}
-
-			if status == "SUCCESS" {
-				var innerResult map[string]interface{}
-				if innerErr := json.Unmarshal([]byte(singleResult.Result), &innerResult); innerErr == nil {
-					if innerSuccess, ok := innerResult["success"].(bool); ok && !innerSuccess {
-						status = "FAILURE"
-					}
-				}
-			}
-
-			//if debug { 
-			//	log.Printf("[DEBUG][%s] DirectAppCall: result length %d, status %s", execution.ExecutionId, len(singleResult.Result), status)
-			//}
-
-			return withAppActionResource(resolvedAppId, action.Name, []byte(singleResult.Result)), debugUrl, resolvedAppName, []string{}, action.Name, nil
+			return withAppActionResource(resolvedAppId, actionName, []byte(singleResult.Result)), nil
 		}
 
 		if len(singleResult.Errors) > 0 {
 			errMsg := strings.Join(singleResult.Errors, "\n")
-			return []byte(errMsg), debugUrl, resolvedAppName, []string{}, action.Name, errors.New(errMsg)
+			return []byte(errMsg), errors.New(errMsg)
 		}
 	}
 
 	// Fallback: return raw body when the response isn't a well-formed SingleResult
-	return respBody, debugUrl, resolvedAppName, []string{}, action.Name, nil
+	return respBody, nil
 }
 
 // This is JUST for Singul actions with AI agents.
@@ -2705,6 +2772,11 @@ func RunAgentDecisionSingulActionHandler(execution WorkflowExecution, decision A
 
 	newFields := []schemaless.Valuereplace{}
 	for _, field := range decision.Fields {
+		// The user's approval note, not an app parameter
+		if field.Key == "approve" {
+			continue
+		}
+
 		newFields = append(newFields, schemaless.Valuereplace{
 			Key:   field.Key,
 			Value: field.Value,
@@ -2995,7 +3067,130 @@ func isAgentToolAllowed(agentOutput AgentOutput, decision AgentDecision) (bool, 
 		}
 	}
 
+	// Apps found by the app lookup earlier in this run can be called
+	// with the user's saved auth, to look at real data and test nodes.
+	if isToolReadyFromBuilderLookup(agentOutput, decision.Tool) {
+		return true, nil
+	}
+
 	return false, allowedTools
+}
+
+// The approve handler (agentic answers in shared.go) appends this field when the user approves
+func isAgentDecisionApproved(decision AgentDecision) bool {
+	for _, field := range decision.Fields {
+		if field.Key == "approve" && strings.HasPrefix(field.Value, "Approved to continue") {
+			return true
+		}
+	}
+	return false
+}
+
+// Sent back to the model when it calls an app without saying which action
+func missingActionReason(tool string) string {
+	reason := fmt.Sprintf("Nothing was run: the call to '%s' had no action. Call it again with the action name in \"action\" (from get_action or search_actions), e.g. execute_python for Shuffle Tools.", tool)
+	marshalled, _ := json.Marshal(map[string]interface{}{"success": false, "reason": reason})
+	return string(marshalled)
+}
+
+// True if an app lookup (search_actions or get_action) in this run returned the
+// tool as authenticated, or as needing no authentication.
+func isToolReadyFromBuilderLookup(agentOutput AgentOutput, tool string) bool {
+	wanted := normalizeAgentToolName(tool)
+	if len(wanted) == 0 {
+		return false
+	}
+
+	for _, app := range getBuilderLookupReadyApps(agentOutput.Decisions) {
+		if normalizeAgentToolName(app.AppName) == wanted || strings.EqualFold(app.AppID, wanted) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Apps the app lookups in these decisions returned as ready to call: authenticated, or needing no auth
+func getBuilderLookupReadyApps(decisions []AgentDecision) []AppActionResponse {
+	ready := []AppActionResponse{}
+	seen := map[string]bool{}
+	add := func(app AppActionResponse) {
+		if len(app.AppID) == 0 || seen[app.AppID] || !(app.Authenticated || !app.AuthenticationRequired) {
+			return
+		}
+		seen[app.AppID] = true
+		ready = append(ready, app)
+	}
+
+	for _, previous := range decisions {
+		action := normalizeToolName(previous.Action)
+		if len(previous.RunDetails.RawResponse) == 0 {
+			continue
+		}
+
+		switch {
+		// Catalog responses: search_actions rows and get_action entries carry app, app_id and ready
+		case strings.Contains(action, "searchactions") || strings.Contains(action, "searchappactions"):
+			wrapped := struct {
+				Body struct {
+					Results []CatalogSearchHit `json:"results"`
+				} `json:"body"`
+			}{}
+			if json.Unmarshal([]byte(previous.RunDetails.RawResponse), &wrapped) != nil {
+				continue
+			}
+			for _, hit := range wrapped.Body.Results {
+				if hit.Ready {
+					add(AppActionResponse{AppName: hit.AppName, AppID: hit.AppID, Authenticated: true, AuthenticationRequired: true})
+				}
+			}
+
+		case action == "getaction" || action == "getappaction":
+			wrapped := struct {
+				Body struct {
+					Entry CatalogActionEntry `json:"entry"`
+					Ready bool               `json:"ready"`
+				} `json:"body"`
+			}{}
+			if json.Unmarshal([]byte(previous.RunDetails.RawResponse), &wrapped) == nil && wrapped.Body.Ready {
+				add(AppActionResponse{AppName: wrapped.Body.Entry.AppName, AppID: wrapped.Body.Entry.AppID, Authenticated: true, AuthenticationRequired: true})
+			}
+		}
+	}
+
+	return ready
+}
+
+// A builder chat that creates a workflow becomes part of it: the workflow ID goes in the run's
+// execution_argument, which the editor's chat history groups by and later turns build on.
+func linkBuilderRunToCreatedWorkflow(ctx context.Context, executionId string, rawResponse string) {
+	parsed := struct {
+		Body struct {
+			WorkflowId string `json:"workflow_id"`
+			Id         string `json:"id"`
+		} `json:"body"`
+	}{}
+	if err := json.Unmarshal([]byte(rawResponse), &parsed); err != nil {
+		return
+	}
+
+	workflowId := parsed.Body.WorkflowId
+	if len(workflowId) == 0 {
+		workflowId = parsed.Body.Id
+	}
+	if len(workflowId) != 36 {
+		return
+	}
+
+	exec, err := GetWorkflowExecution(ctx, executionId)
+	if err != nil || exec == nil || len(exec.ExecutionArgument) > 0 {
+		return
+	}
+
+	exec.ExecutionArgument = workflowId
+	if err := SetWorkflowExecution(ctx, *exec, true); err != nil {
+		log.Printf("[WARNING][%s] AI Agent: failed linking chat to created workflow %s: %s", executionId, workflowId, err)
+	}
 }
 
 // Runs an Agent Decision -> returns the result from it
@@ -3028,7 +3223,9 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			log.Printf("[WARNING][%s] Failed agent decision unmarshal (not critical): %s", execution.ExecutionId, err)
 		}
 
-		if foundDecision.RunDetails.StartedAt > 0 {
+		// A decision held for approval (status WAITING) runs again once the user approves it
+		heldThenApproved := foundDecision.RunDetails.Status == "WAITING" && isAgentDecisionApproved(decision)
+		if foundDecision.RunDetails.StartedAt > 0 && !heldThenApproved {
 			log.Printf("[DEBUG][%s] Decision %s already has status '%s'. Returning as it's already started..", execution.ExecutionId, decision.RunDetails.Id, foundDecision.RunDetails.Status)
 			return
 		}
@@ -3058,12 +3255,45 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 	if decision.Action == "user_input" || decision.Action == "answer" || decision.Action == "ask" || decision.Action == "question" || decision.Action == "finish" || decision.Category == "standalone" {
 	} else {
 		toolAllowed, allowedTools := isAgentToolAllowed(agentOutput, decision)
+
+		// Any app in Shuffle can be added to the session; the approval below asks the user first
+		if !toolAllowed {
+			if _, found := resolveAgentDecisionApp(ctx, execution, getAgentOrgUser(ctx, execution), decision.Tool); found {
+				toolAllowed = true
+			}
+		}
+
+		// Covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go
+		approval := builderApproval{Mode: "run"}
+		if toolAllowed && decision.Category == "singul" && len(decision.Action) > 0 {
+			approval = evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
+			decision.RunDetails.ApprovalScope = approval.Scope
+			decision.RunDetails.ApprovalCovers = approval.Covers
+		}
+
 		if !toolAllowed {
 			decision.RunDetails.Status = "FAILURE"
-			decision.RunDetails.RawResponse = fmt.Sprintf("Tool '%s' is not allowed for this run. Allowed tools: %s", decision.Tool, strings.Join(allowedTools, ", "))
+			decision.RunDetails.RawResponse = fmt.Sprintf("No app named '%s' was found in Shuffle. Find the app with shuffle_apps search_actions and call it by the name it returns. Tools already in this run: %s", decision.Tool, strings.Join(allowedTools, ", "))
 			if debug {
 				log.Printf("[WARNING][%s] AI Agent blocked disallowed tool '%s' for decision %s. Allowed tools: %s", execution.ExecutionId, decision.Tool, decision.RunDetails.Id, strings.Join(allowedTools, ", "))
 			}
+		} else if len(decision.Action) == 0 {
+			decision.RunDetails.Status = "FAILURE"
+			decision.RunDetails.RawResponse = missingActionReason(decision.Tool)
+		} else if addedNodes := countBuilderActionNodesAdded(decision); isBuilderAppTool(decision.Tool) && addedNodes > 1 {
+			// One action node per update, so each node is tested on real data before the next is built
+			decision.RunDetails.Status = "FAILURE"
+			decision.RunDetails.RawResponse = fmt.Sprintf(`{"success": false, "reason": "Nothing was changed. This update adds %d action nodes; add ONE action node per put_agent_update (its branch and set_start_node can go with it). Then test that node by calling its app action with the same parameters on real data, and build the next node from that output. Triggers don't count towards the limit."}`, addedNodes)
+		} else if approval.Mode == "refuse" {
+			log.Printf("[INFO][%s] AI Agent: refusing decision %s (%s / %s): the user denied scope %s earlier", execution.ExecutionId, decision.RunDetails.Id, decision.Tool, decision.Action, approval.Scope)
+			decision.ApprovalRequired = false
+			decision.RunDetails.Status = "FAILURE"
+			decision.RunDetails.RawResponse = builderApprovalRefusal(approval)
+		} else if approval.Mode == "ask" {
+			// Steps outside an approved scope wait for the user's approval in the agent UI
+			log.Printf("[INFO][%s] AI Agent: holding decision %s (%s / %s) for user approval, scope %s", execution.ExecutionId, decision.RunDetails.Id, decision.Tool, decision.Action, approval.Scope)
+			decision.ApprovalRequired = true
+			decision.RunDetails.Status = "WAITING"
 		} else {
 			// Singul handler
 			if debug {
@@ -3118,6 +3348,10 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 				}
 			} else {
 				decision.RunDetails.Status = "FINISHED"
+
+				if action := strings.ToLower(decision.Action); isBuilderAppTool(decision.Tool) && (strings.Contains(action, "create_workflow") || strings.Contains(action, "duplicate_workflow")) {
+					linkBuilderRunToCreatedWorkflow(ctx, execution.ExecutionId, decision.RunDetails.RawResponse)
+				}
 			}
 		}
 
@@ -3163,7 +3397,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 	//     2. Send the result through AI again to check if it changes (?). Should there be a verdict here?
 	//     3: Start the next steps of decisions after updates
 
-	baseUrl := getBackendBaseUrl()
+	baseUrl := getAgentSelfUrl()
 
 	//url := fmt.Sprintf("%s/api/v1/apps/categories/run?authorization=%s&execution_id=%s", baseUrl, execution.Authorization, execution.ExecutionId)
 	url := fmt.Sprintf("%s/api/v1/streams", baseUrl)

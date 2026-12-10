@@ -5329,6 +5329,11 @@ type AgentDecisionRunDetails struct {
 	DebugUrl       string   `json:"debug_url,omitempty" datastore:"debug_url"`
 	CategoryLabels []string `json:"category_labels,omitempty" datastore:"category_labels"`
 	ActionName     string   `json:"action_name,omitempty" datastore:"action_name"`
+
+	// Builder approvals: set by the backend when it holds a step, never by the model.
+	// Approving a held step approves this scope for the rest of the chat.
+	ApprovalScope  string `json:"approval_scope,omitempty" datastore:"approval_scope"`
+	ApprovalCovers string `json:"approval_covers,omitempty" datastore:"approval_covers"`
 }
 
 // Each decision
@@ -5528,6 +5533,10 @@ type MinimalWorkflow struct {
 	Triggers       []MinimalTrigger `json:"triggers"`
 	Errors         []string         `json:"errors,omitempty"`
 	StartTriggerID string           `json:"start_trigger_id,omitempty"`
+
+	// Set when this is an unsaved agent draft (put_agent_update without save_workflow), not the saved workflow
+	Draft     bool   `json:"draft,omitempty"`
+	DraftNote string `json:"draft_note,omitempty"`
 }
 
 type NGramItem struct {
@@ -6384,6 +6393,8 @@ type WorkflowSetOpsResponse struct {
 	Workflow          *MinimalWorkflow  `json:"workflow"`
 	IDMapping         map[string]string `json:"id_mapping,omitempty"` // Maps temp_id → real_id for new nodes
 	CacheExpiresIn    int               `json:"cache_expires_in"`     // seconds
+	Saved             bool              `json:"saved"`                // false: the edits are a draft until an operation saves them
+	Next              string            `json:"next,omitempty"`
 	Error             string            `json:"error,omitempty"`
 	FailedAtOp        int               `json:"failed_at_op,omitempty"`
 

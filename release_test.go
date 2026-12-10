@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"github.com/frikky/kin-openapi/openapi3"
 	cache "github.com/patrickmn/go-cache"
 	uuid "github.com/satori/go.uuid"
 	"google.golang.org/api/option"
@@ -5023,5 +5024,157 @@ func TestDatastoreEnrichmentsTagsRevisionsSuborgAndTimeout(t *testing.T) {
 	}
 	if len(ttlKeys) != 1 || ttlKeys[0].Key != "fresh_key" {
 		t.Fatalf("expected expired_key to be auto-removed by category Timeout=120, got %+v", ttlKeys)
+	}
+}
+
+// ---- Agent approvals for every session ----
+
+func TestAgentApprovalScopes(t *testing.T) {
+	step := func(tool, action string) AgentDecision {
+		return AgentDecision{Tool: tool, Action: action, RunDetails: AgentDecisionRunDetails{Id: "d1"}}
+	}
+
+	// Shuffle's own apps: writes run, deletes ask
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "patch_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "patch_incident", Safety: "write"}, ""); kind != "builder" {
+		t.Fatalf("internal write should never ask, got kind %s", kind)
+	}
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "delete_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "delete_incident", Safety: "destructive"}, ""); kind != "destructive" {
+		t.Fatalf("internal delete should ask, got kind %s", kind)
+	}
+
+	// Matched by name when the app lookup didn't resolve it
+	if kind, _, _ := builderApprovalScope(step("shuffle_vulnerabilities", "patch_vulnerability"), "shuffle vulnerabilities", "shuffle_vulnerabilities", "", nil, ""); kind != "builder" {
+		t.Fatalf("internal write by name should never ask, got kind %s", kind)
+	}
+
+	// A third-party app's first read asks, and a later read of it runs once that was approved
+	kind, scope, _ := builderApprovalScope(step("virustotal", "get_ip_report"), "vt", "VirusTotal", "auth1", &CatalogActionEntry{Action: "get_ip_report", Safety: "read"}, "")
+	if mode, _ := decideBuilderApproval(nil, step("virustotal", "get_ip_report"), kind, scope); mode != "ask" {
+		t.Fatalf("first read of a new app should ask, got %s", mode)
+	}
+	approved := step("virustotal", "get_ip_report")
+	approved.RunDetails = AgentDecisionRunDetails{Id: "d0", ApprovalScope: scope}
+	approved.Fields = []Valuereplace{{Key: "approve", Value: "Approved to continue at now"}}
+	if mode, _ := decideBuilderApproval([]AgentDecision{approved}, step("virustotal", "get_ip_report"), kind, scope); mode != "run" {
+		t.Fatalf("approved read scope should run, got %s", mode)
+	}
+
+	// Apps configured on the agent count as approved, by name
+	if !isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "CrowdStrike Falcon") {
+		t.Fatalf("configured tool not recognised")
+	}
+	if isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "gmail") {
+		t.Fatalf("unconfigured tool treated as configured")
+	}
+}
+
+func TestLowercaseNodeReferences(t *testing.T) {
+	workflow := &Workflow{Actions: []Action{{Label: "Find Invite Emails"}}}
+	ops := []WorkflowOperation{{Op: "add_node", Data: json.RawMessage(`{"label":"Create Page","params":{"id":"$Find_Invite_Emails.body.messages.#0.id","other":"$Unknown_Var","next":"$Create_Page.body.Items"}}`)}}
+	lowercaseNodeReferences(workflow, ops)
+	want := `{"label":"Create Page","params":{"id":"$find_invite_emails.body.messages.#0.id","other":"$Unknown_Var","next":"$create_page.body.Items"}}`
+	if string(ops[0].Data) != want {
+		t.Fatalf("got %s", ops[0].Data)
+	}
+}
+
+// ---- Agent decisions without an action ----
+
+func TestMissingActionReason(t *testing.T) {
+	parsed := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(missingActionReason(`Shuffle "Tools"`)), &parsed); err != nil {
+		t.Fatalf("reason is not valid JSON: %v", err)
+	}
+	if parsed["success"] != false || !strings.Contains(parsed["reason"].(string), `Shuffle "Tools"`) {
+		t.Fatalf("unexpected reason: %v", parsed)
+	}
+}
+
+// ---- Duplicating a workflow ----
+
+func TestResetDuplicatedWorkflow(t *testing.T) {
+	oldId := "11111111-1111-1111-1111-111111111111"
+	workflow := &Workflow{
+		Triggers: []Trigger{{
+			ID:     oldId,
+			Status: "running",
+			Parameters: []WorkflowAppActionParameter{
+				{Name: "url", Value: "https://shuffler.io/api/v1/hooks/webhook_" + oldId},
+				{Name: "tmp", Value: "webhook_" + oldId},
+			},
+		}},
+		Branches:           []Branch{{SourceID: oldId, DestinationID: "action-1"}},
+		ChildWorkflowIds:   []string{"child"},
+		SuborgDistribution: []string{"suborg"},
+	}
+
+	resetDuplicatedWorkflow(workflow)
+
+	trigger := workflow.Triggers[0]
+	if trigger.ID == oldId || len(trigger.ID) != 36 || trigger.Status != "uninitialized" {
+		t.Fatalf("trigger not reset: %+v", trigger)
+	}
+	for _, param := range trigger.Parameters {
+		if strings.Contains(param.Value, oldId) || !strings.Contains(param.Value, trigger.ID) {
+			t.Fatalf("param %s still points at the old trigger: %s", param.Name, param.Value)
+		}
+	}
+	if workflow.Branches[0].SourceID != trigger.ID || workflow.Branches[0].DestinationID != "action-1" {
+		t.Fatalf("branch not moved to the new trigger: %+v", workflow.Branches[0])
+	}
+	if len(workflow.ChildWorkflowIds) != 0 || len(workflow.SuborgDistribution) != 0 {
+		t.Fatalf("suborg links copied: %+v %+v", workflow.ChildWorkflowIds, workflow.SuborgDistribution)
+	}
+}
+
+// ---- Builder request bodies from separate fields ----
+
+func TestBodyFromSeparateFields(t *testing.T) {
+	createOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "minimal", In: "query", Example: "true"}},
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"name":"${name}","description":"${description}"}`}},
+	}}
+	updateOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"workflow_id": "${workflow_id}", "operations": []}`}},
+	}}
+
+	checks := []struct {
+		name   string
+		op     *openapi3.Operation
+		fields map[string]string
+		want   string
+	}{
+		{"create from name and description", createOp, map[string]string{"name": "Copy $x", "description": "d", "minimal": "true"}, `{"description":"d","name":"Copy $x"}`},
+		{"operations stay a JSON array", updateOp, map[string]string{"workflowid": "abc", "operations": `[{"op":"save_workflow"}]`}, `{"operations":[{"op":"save_workflow"}],"workflow_id":"abc"}`},
+		{"nothing matching gives no body", createOp, map[string]string{"other": "x"}, ""},
+		{"no JSON example gives no body", &openapi3.Operation{Parameters: openapi3.Parameters{{Value: &openapi3.Parameter{Name: "body", In: "body", Example: "1.2.3.4"}}}}, map[string]string{"name": "x"}, ""},
+	}
+	for _, check := range checks {
+		if got := bodyFromSeparateFields(check.op, check.fields); got != check.want {
+			t.Errorf("%s: got %s, want %s", check.name, got, check.want)
+		}
+	}
+
+	if request, ok := buildInternalAppRequest("/api/v1/workflows", "post", createOp, map[string]string{"body": `{"name":"kept"}`, "name": "ignored"}); !ok || string(request.Body) != `{"name":"kept"}` {
+		t.Errorf("a sent body must be used as is, got %s", request.Body)
+	}
+}
+
+// Unified MCP read/write take environment and auth_id, for hybrid (cloud + on-prem Orborus) setups
+func TestUnifiedMCPRunTarget(t *testing.T) {
+	for _, tool := range unifiedMCPTools() {
+		if tool.Name != "read" && tool.Name != "write" {
+			continue
+		}
+		for _, key := range []string{"environment", "auth_id", "arguments"} {
+			if _, ok := tool.InputSchema.Properties[key]; !ok {
+				t.Errorf("%s is missing %s", tool.Name, key)
+			}
+		}
+	}
+
+	// No environment = the org default, without a lookup
+	if env, reason := resolveUnifiedMCPEnvironment(context.Background(), "org", ""); env != "" || reason != "" {
+		t.Errorf("empty environment: got %q, %q", env, reason)
 	}
 }

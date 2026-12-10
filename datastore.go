@@ -17,6 +17,7 @@ import (
 	"os"
 	"strconv"
 	"sort"
+	"time"
 	"crypto/sha1"
 
 	uuid "github.com/satori/go.uuid"
@@ -2606,4 +2607,379 @@ func handleRunDatastoreAutomation(ctx context.Context, cacheData CacheKeyData, a
 	}
 
 	return nil
+}
+
+// ---- Security records (incidents, vulnerabilities) for agents and MCP ----
+// Compact lists, one record, field-level updates and incident comments over the datastore categories the
+// security UI uses. Every read and write goes through the datastore routes themselves (InternalRouter, with
+// the caller's own auth), so their permission and RBAC checks still apply.
+
+var securityRecordCategories = map[string]string{
+	"incidents":       "shuffle-security_incidents",
+	"vulnerabilities": "shuffle-security_vulns",
+}
+
+// OCSF ids, as the security UI maps them (status_id and severity_id are what it reads)
+var incidentStatuses = []string{"", "New", "In Progress", "Resolved", "On Hold", "Escalated", "Merged"}
+var incidentSeverities = []string{"", "Informational", "Low", "Medium", "High", "Critical"}
+
+// Sends a request to another route of this backend as the same caller
+func forwardInternalRequest(request *http.Request, method, path, contentType string, body []byte) (int, []byte) {
+	if InternalRouter == nil {
+		return 500, []byte(`{"success": false, "reason": "Internal router not ready"}`)
+	}
+
+	internal := httptest.NewRequest(method, path, bytes.NewReader(body))
+	for _, header := range []string{"Authorization", "Cookie", "Org-Id", "Agent-Execution-Id"} {
+		if value := request.Header.Get(header); len(value) > 0 {
+			internal.Header.Set(header, value)
+		}
+	}
+	internal.Header.Set("Content-Type", contentType)
+
+	recorder := httptest.NewRecorder()
+	InternalRouter.ServeHTTP(recorder, internal)
+	return recorder.Code, recorder.Body.Bytes()
+}
+
+func writeSecurityRecords(resp http.ResponseWriter, status int, output interface{}) {
+	marshalled, _ := json.Marshal(output)
+	resp.Header().Set("Content-Type", "application/json")
+	resp.WriteHeader(status)
+	resp.Write(marshalled)
+}
+
+// /api/v1/security/{kind}[/{id}[/comments]] -> kind, category, id
+func parseSecurityRecordPath(request *http.Request) (string, string, string) {
+	location := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
+	if len(location) < 4 {
+		return "", "", ""
+	}
+
+	kind := location[3]
+	id := ""
+	if len(location) >= 5 {
+		id, _ = url.PathUnescape(location[4])
+	}
+	return kind, securityRecordCategories[kind], id
+}
+
+// First non-empty value among dot paths, e.g. "finding_info.title"
+func securityRecordField(record map[string]interface{}, paths ...string) interface{} {
+	for _, path := range paths {
+		var current interface{} = record
+		for _, part := range strings.Split(path, ".") {
+			object, ok := current.(map[string]interface{})
+			if !ok {
+				current = nil
+				break
+			}
+			current = object[part]
+		}
+
+		if current != nil && fmt.Sprintf("%v", current) != "" {
+			return current
+		}
+	}
+	return nil
+}
+
+func securityRecordLabel(labels []string, id interface{}, fallback interface{}) string {
+	if number, ok := id.(float64); ok && int(number) > 0 && int(number) < len(labels) {
+		return strings.ToLower(strings.ReplaceAll(labels[int(number)], " ", "_"))
+	}
+	if fallback != nil {
+		return strings.ToLower(strings.ReplaceAll(fmt.Sprintf("%v", fallback), " ", "_"))
+	}
+	return ""
+}
+
+func securityRecordRow(kind string, key CacheKeyData, record map[string]interface{}) map[string]interface{} {
+	field := func(paths ...string) interface{} { return securityRecordField(record, paths...) }
+	row := map[string]interface{}{"id": key.Key, "created": key.Created, "edited": key.Edited}
+
+	if kind == "incidents" {
+		row["title"] = field("title", "finding_info.title", "message")
+		row["status"] = securityRecordLabel(incidentStatuses, field("status_id"), field("status"))
+		row["severity"] = securityRecordLabel(incidentSeverities, field("severity_id"), field("severity"))
+		row["assignee"] = field("metadata.extensions.custom_attributes.assignee", "assignee")
+		row["created_time"] = field("created_time", "time")
+		row["modified_time"] = field("modified_time")
+	} else {
+		for _, name := range []string{"title", "severity", "status", "category", "asset_name", "cve_id", "package_name", "last_seen"} {
+			row[name] = field(name)
+		}
+	}
+
+	for name, value := range row {
+		if value == nil || value == "" {
+			delete(row, name)
+		}
+	}
+	return row
+}
+
+// GET /api/v1/security/{kind}?query=&status=&severity=&limit=&cursor=
+func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeSecurityRecords(resp, 401, map[string]interface{}{"success": false, "reason": "Authentication failed"})
+		return
+	}
+
+	kind, category, _ := parseSecurityRecordPath(request)
+	if len(category) == 0 {
+		writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": "Use /api/v1/security/incidents or /api/v1/security/vulnerabilities"})
+		return
+	}
+
+	params := request.URL.Query()
+	query := strings.ToLower(strings.TrimSpace(params.Get("query")))
+	status := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(params.Get("status")), " ", "_"))
+	severity := strings.ToLower(strings.TrimSpace(params.Get("severity")))
+	limit, _ := strconv.Atoi(params.Get("limit"))
+	if limit <= 0 {
+		limit = 25
+	} else if limit > 100 {
+		limit = 100
+	}
+
+	// ponytail: filters scan up to 500 records per call; move them into the datastore query if categories outgrow it
+	rows := []map[string]interface{}{}
+	cursor := params.Get("cursor")
+	for scanned := 0; scanned < 500; {
+		// Ask only for what still fits, so a page never holds matches past the limit that the cursor would skip
+		path := fmt.Sprintf("/api/v2/datastore/category/%s?top=%d", url.PathEscape(category), limit-len(rows))
+		if len(cursor) > 0 {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+
+		code, body := forwardInternalRequest(request, "GET", path, "application/json", nil)
+		if code >= 300 {
+			resp.Header().Set("Content-Type", "application/json")
+			resp.WriteHeader(code)
+			resp.Write(body)
+			return
+		}
+
+		page := CacheReturn{}
+		json.Unmarshal(body, &page)
+		for _, key := range page.Keys {
+			if len(query) > 0 && !strings.Contains(strings.ToLower(key.Key+" "+key.Value), query) {
+				continue
+			}
+
+			record := map[string]interface{}{}
+			json.Unmarshal([]byte(key.Value), &record)
+			row := securityRecordRow(kind, key, record)
+			if (len(status) > 0 && row["status"] != status) || (len(severity) > 0 && row["severity"] != severity) {
+				continue
+			}
+			rows = append(rows, row)
+		}
+
+		scanned += len(page.Keys)
+		cursor = page.Cursor
+		if len(page.Keys) == 0 || len(cursor) == 0 || len(rows) >= limit {
+			break
+		}
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		edited := func(row map[string]interface{}) int64 { value, _ := row["edited"].(int64); return value }
+		return edited(rows[i]) > edited(rows[j])
+	})
+
+	output := map[string]interface{}{"success": true, "kind": kind, "count": len(rows), "records": rows}
+	if len(cursor) > 0 {
+		output["next_cursor"] = cursor
+		output["next"] = "More records exist: pass next_cursor as cursor to continue."
+	} else {
+		output["next"] = "Get one record by its id for the full details."
+	}
+	writeSecurityRecords(resp, 200, output)
+}
+
+// Reads one record through the datastore route: the record, or the route's own error
+func getSecurityRecord(request *http.Request, category, id string) (map[string]interface{}, int, []byte) {
+	code, body := forwardInternalRequest(request, "GET", fmt.Sprintf("/api/v2/datastore/category/%s/%s", url.PathEscape(category), url.PathEscape(id)), "application/json", nil)
+	if code >= 300 {
+		return nil, code, body
+	}
+
+	key := CacheKeyData{}
+	record := map[string]interface{}{}
+	if err := json.Unmarshal(body, &key); err != nil || json.Unmarshal([]byte(key.Value), &record) != nil {
+		return nil, 404, []byte(fmt.Sprintf(`{"success": false, "reason": "Record '%s' not found or not JSON"}`, id))
+	}
+	return record, code, body
+}
+
+func saveSecurityRecord(request *http.Request, category, id string, record map[string]interface{}) (int, []byte) {
+	value, _ := json.Marshal(record)
+	// Like a manual save in the UI: the whole record, without re-running the category's automations
+	body, _ := json.Marshal([]CacheKeyData{{Key: id, Value: string(value), Category: category, IgnoreSecurityRules: true}})
+	return forwardInternalRequest(request, "POST", "/api/v2/datastore", "application/json", body)
+}
+
+// GET /api/v1/security/{kind}/{id}
+func HandleGetSecurityRecord(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeSecurityRecords(resp, 401, map[string]interface{}{"success": false, "reason": "Authentication failed"})
+		return
+	}
+
+	kind, category, id := parseSecurityRecordPath(request)
+	if len(category) == 0 || len(id) == 0 {
+		writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": "Use /api/v1/security/{incidents|vulnerabilities}/{id}"})
+		return
+	}
+
+	record, code, body := getSecurityRecord(request, category, id)
+	if record == nil {
+		resp.Header().Set("Content-Type", "application/json")
+		resp.WriteHeader(code)
+		resp.Write(body)
+		return
+	}
+
+	writeSecurityRecords(resp, 200, map[string]interface{}{"success": true, "kind": kind, "id": id, "record": record})
+}
+
+// PATCH /api/v1/security/{kind}/{id}: merges the body into the record (nested objects merge, lists of
+// objects with an id merge by id, anything else is replaced) and saves it. For incidents, status and
+// severity accept the names (e.g. "resolved", "high") and keep status_id and severity_id in step.
+func HandleUpdateSecurityRecord(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeSecurityRecords(resp, 401, map[string]interface{}{"success": false, "reason": "Authentication failed"})
+		return
+	}
+
+	kind, category, id := parseSecurityRecordPath(request)
+	changes := map[string]interface{}{}
+	body, _ := ioutil.ReadAll(request.Body)
+	if len(category) == 0 || len(id) == 0 || json.Unmarshal(body, &changes) != nil || len(changes) == 0 {
+		writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": "Send the fields to change as a JSON object to /api/v1/security/{incidents|vulnerabilities}/{id}"})
+		return
+	}
+
+	record, code, errorBody := getSecurityRecord(request, category, id)
+	if record == nil {
+		resp.Header().Set("Content-Type", "application/json")
+		resp.WriteHeader(code)
+		resp.Write(errorBody)
+		return
+	}
+
+	if kind == "incidents" {
+		for _, pair := range []struct {
+			name   string
+			labels []string
+		}{{"status", incidentStatuses}, {"severity", incidentSeverities}} {
+			value, ok := changes[pair.name].(string)
+			if !ok {
+				continue
+			}
+
+			normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), " ", "_"))
+			if normalized == "closed" {
+				normalized = "resolved"
+			}
+			found := false
+			for index, label := range pair.labels {
+				if index > 0 && strings.ToLower(strings.ReplaceAll(label, " ", "_")) == normalized {
+					changes[pair.name], changes[pair.name+"_id"], found = label, index, true
+				}
+			}
+			if !found {
+				options := []string{}
+				for _, label := range pair.labels[1:] {
+					options = append(options, strings.ToLower(strings.ReplaceAll(label, " ", "_")))
+				}
+				writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": fmt.Sprintf("Unknown %s '%s'. Use one of: %s", pair.name, value, strings.Join(options, ", "))})
+				return
+			}
+		}
+		changes["modified_time"] = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	updated := mergeJSON(record, changes)
+	if code, body := saveSecurityRecord(request, category, id, updated); code >= 300 {
+		resp.Header().Set("Content-Type", "application/json")
+		resp.WriteHeader(code)
+		resp.Write(body)
+		return
+	}
+
+	changed := []string{}
+	for name := range changes {
+		changed = append(changed, name)
+	}
+	sort.Strings(changed)
+	writeSecurityRecords(resp, 200, map[string]interface{}{"success": true, "kind": kind, "id": id, "changed": changed})
+}
+
+// POST /api/v1/security/incidents/{id}/comments {"text": "..."}: appends a comment as the caller
+func HandleAddIncidentComment(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeSecurityRecords(resp, 401, map[string]interface{}{"success": false, "reason": "Authentication failed"})
+		return
+	}
+
+	_, category, id := parseSecurityRecordPath(request)
+	input := struct {
+		Text string `json:"text"`
+	}{}
+	body, _ := ioutil.ReadAll(request.Body)
+	json.Unmarshal(body, &input)
+	if category != securityRecordCategories["incidents"] || len(id) == 0 || len(strings.TrimSpace(input.Text)) == 0 {
+		writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": `Send {"text": "..."} to /api/v1/security/incidents/{id}/comments`})
+		return
+	}
+
+	record, code, errorBody := getSecurityRecord(request, category, id)
+	if record == nil {
+		resp.Header().Set("Content-Type", "application/json")
+		resp.WriteHeader(code)
+		resp.Write(errorBody)
+		return
+	}
+
+	// Comments live where the UI reads them: metadata.extensions.custom_attributes.comments
+	path := []string{"metadata", "extensions", "custom_attributes"}
+	current := record
+	for _, part := range path {
+		next, ok := current[part].(map[string]interface{})
+		if !ok {
+			next = map[string]interface{}{}
+			current[part] = next
+		}
+		current = next
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	comments, _ := current["comments"].([]interface{})
+	current["comments"] = append(comments, map[string]interface{}{"author": user.Username, "timestamp": now, "text": strings.TrimSpace(input.Text)})
+	record["modified_time"] = now
+
+	if code, body := saveSecurityRecord(request, category, id, record); code >= 300 {
+		resp.Header().Set("Content-Type", "application/json")
+		resp.WriteHeader(code)
+		resp.Write(body)
+		return
+	}
+
+	writeSecurityRecords(resp, 200, map[string]interface{}{"success": true, "id": id, "comments": len(comments) + 1})
 }
