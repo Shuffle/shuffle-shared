@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,18 @@ type shuffleMemcacheClient struct {
 	servers []*shuffleMemcacheServer
 }
 
+// memcacheMaxIdleConns is how many idle connections are kept per memcached
+// server (SHUFFLE_MEMCACHED_MAX_IDLE_CONNS, default 64). gomemcache keeps only
+// 2, so concurrent requests keep opening new connections; behind a service
+// mesh every one of them is a new mTLS handshake, and under load the
+// resulting delays exceed the timeout and take servers out of the quorum.
+func memcacheMaxIdleConns() int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("SHUFFLE_MEMCACHED_MAX_IDLE_CONNS"))); err == nil && n > 0 {
+		return n
+	}
+	return 64
+}
+
 func newShuffleMemcacheClient(addresses ...string) *shuffleMemcacheClient {
 	client := &shuffleMemcacheClient{}
 	for _, address := range addresses {
@@ -36,6 +50,7 @@ func newShuffleMemcacheClient(addresses ...string) *shuffleMemcacheClient {
 		_ = selector.SetServers(address)
 		memcacheClient := gomemcache.NewFromSelector(selector)
 		memcacheClient.Timeout = 2 * time.Second
+		memcacheClient.MaxIdleConns = memcacheMaxIdleConns()
 		client.servers = append(client.servers, &shuffleMemcacheServer{
 			address:  address,
 			client:   memcacheClient,
