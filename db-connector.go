@@ -211,8 +211,19 @@ func SetOrgStatistics(ctx context.Context, stats ExecutionInfo, id string) error
 	return nil
 }
 
+var validCacheName = regexp.MustCompile(`^[a-zA-Z0-9_.:-]+$`)
+
+func normalizeCacheName(name string) string {
+	name = strings.ReplaceAll(name, " ", "_")
+	if len(name) > maxCacheKeyLength || !validCacheName.MatchString(name) {
+		return md5sum([]byte(name))
+	}
+	return name
+}
+
 // Cache handlers
 func DeleteCache(ctx context.Context, name string) error {
+	name = normalizeCacheName(name)
 	if len(memcached) > 0 {
 		return mc.Delete(name)
 	}
@@ -239,11 +250,8 @@ func GetCache(ctx context.Context, name string) (interface{}, error) {
 		return "", nil
 	}
 
-	name = strings.Replace(name, " ", "_", -1)
 	originalKey := name
-	if len(name) > maxCacheKeyLength || !regexp.MustCompile(`^[a-zA-Z0-9_.:-]+$`).MatchString(name) {
-		name = md5sum([]byte(name))
-	}
+	name = normalizeCacheName(name)
 
 	if len(memcached) > 0 {
 		item, err := mc.Get(name)
@@ -368,11 +376,8 @@ func SetCache(ctx context.Context, name string, data []byte, expiration int32, u
 		return nil
 	}
 
-	name = strings.Replace(name, " ", "_", -1)
 	originalKey := name
-	if len(name) > maxCacheKeyLength || !regexp.MustCompile(`^[a-zA-Z0-9_.:-]+$`).MatchString(name) {
-		name = md5sum([]byte(name))
-	}
+	name = normalizeCacheName(name)
 
 	if len(data) == 0 {
 		log.Printf("[WARNING] Data is empty with key %s and expiration %d. Skipping cache", originalKey, expiration)
@@ -15337,6 +15342,10 @@ func upsertOrgCacheKeysInListCache(ctx context.Context, orgId string, category s
 			if len(suborg) == 0 || suborg == orgId {
 				continue
 			}
+			id := datastoreLookupID(suborg+"_"+k.Key, category)
+			if err := DeleteCache(ctx, "org_cache_"+id); err != nil && !errors.Is(err, gomemcache.ErrCacheMiss) {
+				log.Printf("[WARNING] Failed evicting distributed datastore key for org %s: %v", suborg, err)
+			}
 			subCopy := k
 			subCopy.PublicAuthorization = ""
 			subCopy.SuborgDistribution = []string{suborg}
@@ -15464,10 +15473,11 @@ func removeOrgCacheKeysFromListCache(ctx context.Context, orgId string, category
 }
 
 type bulkCacheKeyResult struct {
-	dbKey     datastore.Key
-	storeData CacheKeyData
-	cacheData CacheKeyData
-	cacheId   string
+	dbKey              datastore.Key
+	storeData          CacheKeyData
+	cacheData          CacheKeyData
+	cacheId            string
+	previousRecipients []string
 }
 
 // Used for cache for individual organizations
@@ -15631,6 +15641,7 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 
 			// Check for if the key already existed.
 			sameValue := false
+			var previousRecipients []string
 			var config *CacheKeyData
 			var getCacheError error
 			if project.DbType == "opensearch" {
@@ -15785,6 +15796,8 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 				cacheData.Authorization = config.Authorization
 				if len(cacheData.SuborgDistribution) == 0 && len(config.SuborgDistribution) > 0 {
 					cacheData.SuborgDistribution = append([]string(nil), config.SuborgDistribution...)
+				} else if len(cacheData.SuborgDistribution) > 0 {
+					previousRecipients = config.SuborgDistribution
 				}
 				cacheData.PublicAuthorization = config.PublicAuthorization
 
@@ -15863,10 +15876,11 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 
 			cacheData.Changed = keyUpdated
 			resultsChan <- bulkCacheKeyResult{
-				dbKey:     *datastore.NameKey(nameKey, datastoreId, nil),
-				storeData: cacheData,
-				cacheData: plaintextCacheData,
-				cacheId:   newCacheId,
+				dbKey:              *datastore.NameKey(nameKey, datastoreId, nil),
+				storeData:          cacheData,
+				cacheData:          plaintextCacheData,
+				cacheId:            newCacheId,
+				previousRecipients: previousRecipients,
 			}
 		}(cacheData, index)
 	}
@@ -16055,6 +16069,7 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 		if project.CacheDb {
 			cacheListItems := make([]CacheKeyData, 0, len(committedResults))
 			for _, res := range committedResults {
+				evictRemovedDatastoreRecipients(ctx, res.cacheData, res.previousRecipients)
 				if len(res.cacheId) > 0 {
 					if marshalledEntry, err := json.Marshal(res.cacheData); err == nil {
 						_ = SetCache(ctx, res.cacheId, marshalledEntry, 62)
@@ -16711,24 +16726,39 @@ func SetDatastoreKey(ctx context.Context, cacheData CacheKeyData) error {
 	return nil
 }
 
+func datastoreLookupID(id, normalizedCategory string) string {
+	// Some callers already include the category suffix in the ID.
+	if normalizedCategory != "" && !strings.HasSuffix(id, "_"+normalizedCategory) {
+		id += "_" + normalizedCategory
+	}
+	id = url.QueryEscape(id)
+	return id[:min(len(id), 127)]
+}
+
+func evictRemovedDatastoreRecipients(ctx context.Context, key CacheKeyData, previous []string) {
+	if !project.CacheDb {
+		return
+	}
+	for _, orgID := range previous {
+		if orgID == "" || orgID == key.OrgId || ArrayContains(key.SuborgDistribution, orgID) {
+			continue
+		}
+		id := datastoreLookupID(orgID+"_"+key.Key, normalizeOrgCacheCategory(key.Category))
+		if err := DeleteCache(ctx, "org_cache_"+id); err != nil && !errors.Is(err, gomemcache.ErrCacheMiss) {
+			log.Printf("[WARNING] Failed evicting unshared datastore key for org %s: %v", orgID, err)
+		}
+		for _, target := range getOrgCacheListCacheKeys(orgID, key.Category) {
+			DeleteCache(ctx, target.key)
+		}
+	}
+}
+
 // Used for cache for individual organizations
 func GetDatastoreKey(ctx context.Context, id string, category string) (*CacheKeyData, error) {
 	cacheData := &CacheKeyData{}
 	nameKey := "org_cache"
-
 	normalizedCategory := normalizeOrgCacheCategory(category)
-	if len(normalizedCategory) > 0 {
-		// FIXME: If they key itself is 'test_protected' and category
-		// is 'protected' this breaks... Keeping it for now.
-		if !strings.HasSuffix(id, fmt.Sprintf("_%s", normalizedCategory)) {
-			id = fmt.Sprintf("%s_%s", id, normalizedCategory)
-		}
-	}
-
-	id = url.QueryEscape(id)
-	if len(id) > 127 {
-		id = id[0:127]
-	}
+	id = datastoreLookupID(id, normalizedCategory)
 
 	cacheKey := fmt.Sprintf("%s_%s", nameKey, id)
 

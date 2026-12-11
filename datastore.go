@@ -1592,12 +1592,8 @@ func HandleCacheConfig(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	if config.Action == "suborg_distribute" {
-
-		if len(config.SelectedSuborg) == 0 {
-			cache.SuborgDistribution = []string{}
-		} else {
-			cache.SuborgDistribution = config.SelectedSuborg
-		}
+		previous := cache.SuborgDistribution
+		cache.SuborgDistribution = config.SelectedSuborg
 
 		err = SetDatastoreKey(ctx, *cache)
 		if err != nil {
@@ -1606,6 +1602,7 @@ func HandleCacheConfig(resp http.ResponseWriter, request *http.Request) {
 			resp.Write([]byte(fmt.Sprintf(`{"success": false, "reason": "Failed to set key. Does it exist?", "extra": "%s"}`, cache.Key)))
 			return
 		}
+		evictRemovedDatastoreRecipients(ctx, *cache, previous)
 	}
 
 	log.Printf("[INFO] Successfully updated cache key '%s' for org %s", config.Key, orgId)
