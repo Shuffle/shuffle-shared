@@ -931,6 +931,50 @@ func archiveOldStatsToGCSBucket(ctx context.Context, orgId string, stats *Execut
 	return nil
 }
 
+func cascadeStatsToManagerOrgs(ctx context.Context, tmpOrgDetail *Org, dataType string, dbDumpInterval uint) {
+	if len(tmpOrgDetail.ManagerOrgs) == 0 {
+		return
+	}
+
+	cascadeKey := ""
+	switch dataType {
+	case "app_executions":
+		cascadeKey = "childorg_app_executions"
+	case "workflow_executions":
+		cascadeKey = "childorg_workflow_executions"
+	case "agent_tokens":
+		cascadeKey = "childorg_agent_tokens"
+	case "agent_input_tokens":
+		cascadeKey = "child_org_agent_input_tokens"
+	case "agent_output_tokens":
+		cascadeKey = "child_org_agent_output_tokens"
+	case "send_sms":
+		cascadeKey = "childorg_send_sms"
+	case "send_mail":
+		cascadeKey = "childorg_send_mail"
+	case "agent_cached_tokens":
+		cascadeKey = "child_org_agent_cached_tokens"
+	case "agent_executions":
+		cascadeKey = "child_org_agent_executions"
+	case "agent_executions_successful":
+		cascadeKey = "child_org_agent_executions_successful"
+	case "agent_executions_failed":
+		cascadeKey = "child_org_agent_executions_failed"
+	case "agent_max_loops_hit":
+		cascadeKey = "child_org_agent_max_loops_hit"
+	case "llm_tokens":
+		cascadeKey = "child_org_llm_tokens"
+	default:
+		return
+	}
+
+	for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
+		if len(managerOrg.Id) == 36 {
+			IncrementCache(ctx, managerOrg.Id, cascadeKey, int(dbDumpInterval))
+		}
+	}
+}
+
 func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...int) error {
 
 	nameKey := "org_statistics"
@@ -955,114 +999,6 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 		tmpOrgDetail.ManagerOrgs = append(tmpOrgDetail.ManagerOrgs, OrgMini{
 			Id: tmpOrgDetail.CreatorOrg,
 		})
-	}
-
-	// FIXME: Can look for childorg_app_executions here as well which
-	// would make tracking app runs at scale recursively work
-	// The problem is... recursion (:
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "app_executions") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "childorg_app_executions", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "workflow_executions") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "childorg_workflow_executions", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_tokens") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "childorg_agent_tokens", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_input_tokens") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_input_tokens", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_output_tokens") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_output_tokens", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "send_sms") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "childorg_send_sms", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "send_mail") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "childorg_send_mail", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_cached_tokens") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_cached_tokens", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_executions") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_executions", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_executions_successful") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_executions_successful", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_executions_failed") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_executions_failed", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "agent_max_loops_hit") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_agent_max_loops_hit", int(dbDumpInterval))
-			}
-		}
-	}
-
-	if len(tmpOrgDetail.ManagerOrgs) > 0 && (dataType == "llm_tokens") {
-		for _, managerOrg := range tmpOrgDetail.ManagerOrgs {
-			if len(managerOrg.Id) == 36 {
-				IncrementCache(ctx, managerOrg.Id, "child_org_llm_tokens", int(dbDumpInterval))
-			}
-		}
 	}
 
 	concurrentTxn := false
@@ -1245,6 +1181,8 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 		}
 
 	}
+
+	cascadeStatsToManagerOrgs(ctx, tmpOrgDetail, dataType, dbDumpInterval)
 
 	// Could use cache for everything, really
 	if project.CacheDb {
