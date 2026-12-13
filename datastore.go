@@ -144,6 +144,186 @@ func HandleDatastorePostRedirect(resp http.ResponseWriter, request *http.Request
 // GET r.HandleFunc("/api/v2/{datastore_category}", shuffle.HandleDatastoreRedirect).Methods("GET")
 // GET r.HandleFunc("/api/v2/{datastore_category}/{datastore_key}", shuffle.HandleDatastoreGetRedirect).Methods("GET", "OPTIONS")
 
+type datastoreRedirectListResponse struct {
+	Success     bool                     `json:"success"`
+	Data        []map[string]interface{} `json:"data"`
+	Cursor      string                   `json:"cursor"`
+	Amount      int                      `json:"amount"`
+	TotalAmount int                      `json:"total_amount"`
+	Category    string                   `json:"category"`
+}
+
+var datastoreRedirectReservedQueries = []string{
+	// Executions
+	"category",
+	"org_id",
+	"execution_id",
+	"authorization",
+
+	// Collection
+	"top",
+	"cursor",
+
+	// Special
+	"key",
+	"search",
+	"type",
+	"fields",
+	"skip_fields",
+}
+
+// formatDatastoreListResponse unwraps CacheReturn.Keys into structured JSON objects
+// and preserves pagination metadata (cursor, amount, total_amount, category).
+func formatDatastoreListResponse(request *http.Request, cacheReturn CacheReturn) ([]byte, error) {
+	includeFields := []string{}
+	queries := request.URL.Query()
+	skipFields := true
+
+	if skipField, ok := queries["skip_fields"]; ok && len(skipField) > 0 && skipField[0] == "false" {
+		skipFields = false
+	}
+
+	validators := make(map[string]string)
+	for queryKey, values := range queries {
+		if queryKey == "fields" && len(values) > 0 {
+			lowercased := strings.ToLower(values[0])
+			if lowercased == "all" || lowercased == "*" || lowercased == "true" {
+				continue
+			}
+
+			includeFields = strings.Split(lowercased, ",")
+			continue
+		}
+
+		if ArrayContains(datastoreRedirectReservedQueries, queryKey) {
+			continue
+		}
+
+		if len(values) > 0 {
+			validators[queryKey] = values[0]
+		}
+	}
+
+	newKeys := make([]map[string]interface{}, 0, len(cacheReturn.Keys))
+	for _, cacheKey := range cacheReturn.Keys {
+		if len(cacheKey.Value) == 0 {
+			continue
+		}
+
+		if !strings.HasPrefix(cacheKey.Value, "{") || !strings.HasSuffix(cacheKey.Value, "}") {
+			continue
+		}
+
+		mappedValue := map[string]interface{}{}
+		if err := json.Unmarshal([]byte(cacheKey.Value), &mappedValue); err != nil {
+			log.Printf("[ERROR] Failed to unmarshal cacheKey.Value in datastore redirect wrapper: %s", err)
+		}
+
+		if len(validators) > 0 {
+			skipKey := false
+			for filterKey, filterVal := range validators {
+				if mappedValueValue, ok := mappedValue[filterKey]; ok {
+					if fmt.Sprintf("%v", mappedValueValue) != filterVal {
+						skipKey = true
+						continue
+					}
+				} else {
+					skipKey = true
+				}
+			}
+
+			if skipKey {
+				continue
+			}
+		}
+
+		if len(includeFields) > 0 {
+			for fieldKey := range mappedValue {
+				if !ArrayContains(includeFields, strings.ToLower(fieldKey)) {
+					delete(mappedValue, fieldKey)
+				}
+			}
+		}
+
+		if len(mappedValue) == 0 {
+			continue
+		}
+
+		if skipFields {
+			skippedFields := []string{}
+			for fieldKey, value := range mappedValue {
+				if interfaceLargerThan(value, 1000) {
+					delete(mappedValue, fieldKey)
+					skippedFields = append(skippedFields, fieldKey)
+				}
+			}
+
+			if len(skippedFields) > 0 {
+				mappedValue["skipped_fields"] = skippedFields
+			}
+		}
+
+		newKeys = append(newKeys, mappedValue)
+	}
+
+	payload := datastoreRedirectListResponse{
+		Success:     cacheReturn.Success,
+		Data:        newKeys,
+		Cursor:      cacheReturn.Cursor,
+		Amount:      len(newKeys),
+		TotalAmount: cacheReturn.TotalAmount,
+		Category:    cacheReturn.Category,
+	}
+
+	return json.Marshal(payload)
+}
+
+func executeDatastoreRedirectLookup(request *http.Request, category, key string) (int, []byte, bool) {
+	newRequest := request.Clone(context.Background())
+	newRequest.URL.Path = "/api/v2/datastore"
+	if len(key) > 0 {
+		newRequest.URL.Path = fmt.Sprintf("/api/v2/datastore/category/%s/%s", category, key)
+	}
+
+	q := newRequest.URL.Query()
+	q.Set("category", category)
+	newRequest.URL.RawQuery = q.Encode()
+
+	recorder := httptest.NewRecorder()
+	if len(key) > 0 {
+		HandleGetCacheKey(recorder, newRequest)
+	} else {
+		HandleListCacheKeys(recorder, newRequest)
+	}
+
+	result := recorder.Result()
+	defer result.Body.Close()
+	body, err := io.ReadAll(result.Body)
+	if err != nil || len(body) == 0 {
+		return 0, nil, false
+	}
+
+	cacheReturn := CacheReturn{}
+	if err := json.Unmarshal(body, &cacheReturn); err != nil {
+		return 0, nil, false
+	}
+
+	if cacheReturn.Amount == 0 && !(cacheReturn.Key == key && len(cacheReturn.Value) > 0) {
+		return 0, nil, false
+	}
+
+	if len(key) == 0 && len(cacheReturn.Keys) > 0 {
+		marshalled, err := formatDatastoreListResponse(request, cacheReturn)
+		if err != nil {
+			log.Printf("[ERROR] Failed to marshal cacheReturn in datastore redirect wrapper: %s", err)
+		} else {
+			body = marshalled
+		}
+	}
+
+	return result.StatusCode, body, true
+}
+
 // Does NOT need authentication, as this is handled in the "sub-function" 
 func HandleDatastoreGetRedirect(resp http.ResponseWriter, request *http.Request) {
 	cors := HandleCors(resp, request)
@@ -185,66 +365,11 @@ func HandleDatastoreGetRedirect(resp http.ResponseWriter, request *http.Request)
 		category = "shuffle-security_vulns"
 	}
 
-	newRequest := request.Clone(context.Background())
-	newRequest.URL.Path = "/api/v2/datastore"
-	if len(key) > 0 {
-		newRequest.URL.Path = fmt.Sprintf("/api/v2/datastore/category/%s/%s", category, key)
-	}
-
-	q := newRequest.URL.Query()
-	q.Set("category", category)
-	newRequest.URL.RawQuery = q.Encode()
-
 	// Check direct first, then fall back to shuffle-security_* if no values
-	recorder := httptest.NewRecorder()
-	if len(key) > 0 { 
-		HandleGetCacheKey(recorder, newRequest)
-	} else {
-		HandleListCacheKeys(recorder, newRequest)
-	}
-
-	cacheReturn := CacheReturn{}
-	result := recorder.Result()
-	defer result.Body.Close()
-	body, err := io.ReadAll(result.Body)
-	if err == nil && len(body) > 0 {
-		respError := json.Unmarshal(body, &cacheReturn)
-		if respError == nil && (cacheReturn.Amount > 0 || (cacheReturn.Key == key && len(cacheReturn.Value) > 0)) {
-			// Makes the return better
-			if len(key) == 0 && len(cacheReturn.Keys) > 0 { 
-				newKeys := make([]map[string]interface{}, 0)
-				for _, cacheKey := range cacheReturn.Keys {
-					if len(cacheKey.Value) == 0 { 
-						continue
-					}
-
-					if !strings.HasPrefix(cacheKey.Value, "{") || !strings.HasSuffix(cacheKey.Value, "}") {
-						continue
-					}
-
-					mappedValue := map[string]interface{}{}
-					err := json.Unmarshal([]byte(cacheKey.Value), &mappedValue)
-					if err != nil {
-						log.Printf("[ERROR] Failed to unmarshal cacheKey.Value in datastore redirect wrapper: %s", err)
-					}
-
-					newKeys = append(newKeys, mappedValue)
-				}
-
-				if len(newKeys) > 0 { 
-					marshalled, err := json.Marshal(newKeys)
-					if err == nil {
-						body = marshalled
-					} else {
-						log.Printf("[ERROR] Failed to marshal cacheReturn in datastore redirect wrapper: %s", err)
-					}
-				}
-			}
-
-			resp.WriteHeader(result.StatusCode)
-			resp.Write(body)
-			return
-		}
+	if statusCode, body, ok := executeDatastoreRedirectLookup(request, category, key); ok {
+		resp.WriteHeader(statusCode)
+		resp.Write(body)
+		return
 	}
 
 	// Same again with shuffle-security prefix or legacy fallback for vulns
@@ -254,168 +379,11 @@ func HandleDatastoreGetRedirect(resp http.ResponseWriter, request *http.Request)
 		} else {
 			category = "shuffle-security_" + category
 		}
-		newRequest = request.Clone(context.Background())
-		newRequest.URL.Path = "/api/v2/datastore"
-		if len(key) > 0 {
-			newRequest.URL.Path = fmt.Sprintf("/api/v2/datastore/category/%s/%s", category, key)
-		}
 
-		q := newRequest.URL.Query()
-		q.Set("category", category)
-		newRequest.URL.RawQuery = q.Encode()
-
-		// Check direct first, then fall back to shuffle-security_* if no values
-		recorder := httptest.NewRecorder()
-		if len(key) > 0 { 
-			HandleGetCacheKey(recorder, newRequest)
-		} else {
-			HandleListCacheKeys(recorder, newRequest)
-		}
-
-		cacheReturn := CacheReturn{}
-		result := recorder.Result()
-		defer result.Body.Close()
-		body, err = io.ReadAll(result.Body)
-		if err == nil && len(body) > 0 {
-			respError := json.Unmarshal(body, &cacheReturn)
-			if respError == nil && (cacheReturn.Amount > 0 || (cacheReturn.Key == key && len(cacheReturn.Value) > 0)) {
-
-				// Makes the return better
-				if len(key) == 0 && len(cacheReturn.Keys) > 0 { 
-					reservedQueries := []string{
-						// Executions
-						"category",
-						"org_id",
-						"execution_id",
-						"authorization",
-
-						// Collection 
-						"top",
-						"cursor",
-
-						// Special
-						"key",
-						"search",
-						"type",
-						"fields",
-						"skip_fields",
-					}
-
-					includeFields := []string{}
-					queries := request.URL.Query()
-					skipFields := true
-
-					if skipField, ok := queries["skip_fields"]; ok {
-						if len(skipField) > 0 && skipField[0] == "false" {
-							skipFields = false
-						}
-					}
-
-					validators := make(map[string]string)
-					if len(queries) > 0 {
-						// Add a validator. E.g. "active=true" or "name=<asd>"
-						for key, values := range queries {
-							if key == "fields" && len(values) > 0 {
-								lowercased := strings.ToLower(values[0])
-								if lowercased == "all" || lowercased == "*" || lowercased == "true" {
-									continue
-								}
-
-								includeFields = strings.Split(lowercased, ",")
-								continue
-							}
-
-							if ArrayContains(reservedQueries, key) {
-								continue
-							}
-
-							if len(values) > 0 {
-								validators[key] = values[0]
-							}
-						}
-					}
-
-					newKeys := make([]map[string]interface{}, 0)
-					for _, cacheKey := range cacheReturn.Keys {
-						if len(cacheKey.Value) == 0 { 
-							continue
-						}
-
-						if !strings.HasPrefix(cacheKey.Value, "{") || !strings.HasSuffix(cacheKey.Value, "}") {
-							continue
-						}
-
-						mappedValue := map[string]interface{}{}
-						err := json.Unmarshal([]byte(cacheKey.Value), &mappedValue)
-						if err != nil {
-							log.Printf("[ERROR] Failed to unmarshal cacheKey.Value in datastore redirect wrapper: %s", err)
-						}
-
-						// Validate if we should add the key at all
-						if len(validators) > 0 {
-							skipKey := false
-							for key, value := range validators {
-								if mappedValueValue, ok := mappedValue[key]; ok {
-									if fmt.Sprintf("%v", mappedValueValue) != value {
-										skipKey = true
-										continue
-									}
-								} else {
-									skipKey = true
-								}
-							}
-
-							if skipKey { 
-								continue
-							}
-						}
-
-						if len(includeFields) > 0 { 
-							for key, _ := range mappedValue {
-
-								if !ArrayContains(includeFields, strings.ToLower(key)) {
-									delete(mappedValue, key)
-								}
-							}
-						}
-
-						if len(mappedValue) == 0 {
-							continue
-						}
-
-						if skipFields != false {
-							// Look for large values. 
-							skippedFields := []string{}
-							for key, value := range mappedValue {
-								if interfaceLargerThan(value, 1000) { 
-									delete(mappedValue, key)
-									skippedFields = append(skippedFields, key)
-									continue
-								}
-							}
-
-							if len(skippedFields) > 0 {
-								mappedValue["skipped_fields"] = skippedFields 
-							}
-						}
-
-						newKeys = append(newKeys, mappedValue)
-					}
-
-					if len(newKeys) > 0 { 
-						marshalled, err := json.Marshal(newKeys)
-						if err == nil {
-							body = marshalled
-						} else {
-							log.Printf("[ERROR] Failed to marshal cacheReturn in datastore redirect wrapper: %s", err)
-						}
-					}
-				}
-
-				resp.WriteHeader(result.StatusCode)
-				resp.Write(body)
-				return
-			}
+		if statusCode, body, ok := executeDatastoreRedirectLookup(request, category, key); ok {
+			resp.WriteHeader(statusCode)
+			resp.Write(body)
+			return
 		}
 	}
 
