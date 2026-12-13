@@ -15932,7 +15932,7 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 	}
 
 	for _, res := range committedResults {
-		if !res.sameValue {
+		if !res.sameValue && !shouldSkipDatastoreRevisions(res.storeData.Category) {
 			go SetDatastoreKeyRevision(context.Background(), res.storeData)
 		}
 
@@ -16435,6 +16435,10 @@ func GetDatastoreRevisions(ctx context.Context, key, category, orgId string) ([]
 
 const datastoreRevisionDelaySeconds int64 = 10
 
+func shouldSkipDatastoreRevisions(category string) bool {
+	return strings.HasPrefix(normalizeOrgCacheCategory(category), "ioc_")
+}
+
 func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error {
 	nameKey := "org_cache_revisions"
 	timeNow := int64(time.Now().Unix())
@@ -16449,6 +16453,9 @@ func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error 
 	// Test just for protected category (for now)
 	if cacheData.Category == "protected" {
 		return errors.New("Not storing revisions for protected category keys")
+	}
+	if shouldSkipDatastoreRevisions(cacheData.Category) {
+		return nil
 	}
 
 	throttleKey := fmt.Sprintf("org_cache_revision_throttle_%s_%s_%s", cacheData.OrgId, cacheData.Category, cacheData.Key)

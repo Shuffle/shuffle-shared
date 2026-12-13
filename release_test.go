@@ -5021,6 +5021,32 @@ func TestDatastoreEnrichmentsTagsRevisionsSuborgAndTimeout(t *testing.T) {
 		t.Fatalf("expected no new revision on sameValue write, got err=%v, before=%d, after=%d", err, len(revisions), len(revisionsAfterSame))
 	}
 
+	// Writing to ioc_* categories should never store revisions (both bulk writes and direct SetDatastoreKeyRevision)
+	if _, err := SetDatastoreKeyBulk(ctx, []CacheKeyData{
+		{
+			OrgId:    datastoreTestOrg,
+			Key:      "1.2.3.4",
+			Category: "ioc_ipv4",
+			Value:    `{"x_raw_pattern":"1.2.3.4"}`,
+		},
+	}); err != nil {
+		t.Fatalf("SetDatastoreKeyBulk(ioc_ipv4) failed: %v", err)
+	}
+	if err := SetDatastoreKeyRevision(ctx, CacheKeyData{
+		OrgId:    datastoreTestOrg,
+		Key:      "1.2.3.4",
+		Category: "ioc_ipv4",
+		Value:    `{"x_raw_pattern":"1.2.3.4","updated":true}`,
+	}); err != nil {
+		t.Fatalf("SetDatastoreKeyRevision(ioc_ipv4) failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	DeleteCache(ctx, fmt.Sprintf("org_cache_revisions_%s_%s_%s", "1.2.3.4", "ioc_ipv4", datastoreTestOrg))
+	iocRevisions, err := GetDatastoreRevisions(ctx, "1.2.3.4", "ioc_ipv4", datastoreTestOrg)
+	if err != nil || len(iocRevisions) != 0 {
+		t.Fatalf("expected 0 revisions for ioc_ipv4 category, got err=%v, len=%d", err, len(iocRevisions))
+	}
+
 	// 4. SuborgDistribution via HandleCacheConfig and parent-to-child GetAllCacheKeys inheritance
 	childOrgId := "00000000-0000-4000-8000-000000000099"
 	childOrg := Org{
