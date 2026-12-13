@@ -20440,6 +20440,12 @@ func SetDatastoreNGramItem(ctx context.Context, key string, ngramItem *NGramItem
 		return errors.New(fmt.Sprintf("Invalid key for ngram item. Must be at least 38 characters long. Got '%s'", key))
 	}
 
+	if ngramItem == nil {
+		return errors.New("ngram item cannot be nil")
+	}
+
+	ngramItem.Edited = int64(time.Now().Unix())
+
 	nameKey := "datastore_ngram"
 	data, err := json.Marshal(ngramItem)
 	if err != nil {

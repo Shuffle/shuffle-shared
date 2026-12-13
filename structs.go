@@ -5542,6 +5542,7 @@ type NGramItem struct {
 
 	Amount int      `json:"amount"`
 	Ref    []string `json:"ref"` // Reference to other items
+	Edited int64    `json:"edited"`
 }
 
 type AIConfig struct {
