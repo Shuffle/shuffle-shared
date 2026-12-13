@@ -2423,6 +2423,7 @@ func GetDefaultWorkflowByType(workflow Workflow, orgId string, categoryAction Ca
 	} else if parsedActiontype == "assign_&_escalate" || parsedActiontype == "schedules_&_phone_notifications" || parsedActiontype == "schedules_notifications" || parsedActiontype == "phone_notifications" {
 		relevantPeopleId := uuid.NewV4().String()
 		connectToPersonId := uuid.NewV4().String()
+		escalateNextId := uuid.NewV4().String()
 		prepareAgentRun := uuid.NewV4().String()
 		aiAgentRun := uuid.NewV4().String()
 		addAgentResponse := uuid.NewV4().String()
@@ -2603,11 +2604,35 @@ $exec`,
 						},
 					},
 				},
+				Action{
+					Name:           "execute_python",
+					AppID:          "Shuffle Tools",
+					AppName:        "Shuffle Tools",
+					ID:             escalateNextId,
+					AppVersion:     "1.2.0",
+					Environment:    actionEnv,
+					Label:          "Escalate_next",
+					ExecutionDelay: 60,
+					Parameters: []WorkflowAppActionParameter{
+						WorkflowAppActionParameter{
+							Name:      "code",
+							Multiline: true,
+							Required:  true,
+							Value:     getDynamicEscalateCode(escalateNextId),
+						},
+					},
+				},
 			},
 			Branches: []Branch{
 				Branch{
 					SourceID:      relevantPeopleId,
 					DestinationID: connectToPersonId,
+					ID:            uuid.NewV4().String(),
+					Conditions:    []Condition{},
+				},
+				Branch{
+					SourceID:      connectToPersonId,
+					DestinationID: escalateNextId,
 					ID:            uuid.NewV4().String(),
 					Conditions:    []Condition{},
 				},
@@ -5846,9 +5871,10 @@ func GetUsecaseData() string {
 }
 
 func getRelevantPeopleCode() string {
-	return `import json
+	return `# \${skip_liquid}\$
+import json
 import random
-from datetime import datetime, time
+from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 def safe_parse_json(val, default=None):
@@ -5893,11 +5919,19 @@ def is_user_active(user, now_utc):
     if not user.get("enabled"):
         return False
 
-    for sched in user.get("schedules", []):
+    raw_scheds = user.get("schedules")
+    if isinstance(raw_scheds, str):
+        raw_scheds = safe_parse_json(raw_scheds, [])
+    if not isinstance(raw_scheds, list):
+        return False
+
+    for sched in raw_scheds:
         if not isinstance(sched, dict):
             continue
         try:
             tz_str = sched.get("timezone") or "UTC"
+            if not isinstance(tz_str, str):
+                tz_str = "UTC"
             try:
                 tz = ZoneInfo(tz_str)
             except Exception:
@@ -5914,9 +5948,18 @@ def is_user_active(user, now_utc):
                     continue
 
             days = sched.get("daysOfWeek")
+            if isinstance(days, str):
+                days = [x.strip() for x in days.split(",") if x.strip()]
+            elif isinstance(days, (int, float)):
+                days = [int(days)]
+            elif not isinstance(days, (list, tuple, set)):
+                days = []
             if days:
-                weekday = now_local.isoweekday()
-                if weekday not in days and str(weekday) not in days:
+                # UI uses JS weekday indices (0=Sun, 1..6=Mon..Sat); also accept 7=Sun for legacy configs.
+                weekday_js = now_local.isoweekday() % 7
+                weekday_iso = now_local.isoweekday()
+                allowed = set(str(d) for d in days)
+                if str(weekday_js) not in allowed and str(weekday_iso) not in allowed:
                     continue
 
             start_time_str = sched.get("startTime")
@@ -5924,8 +5967,14 @@ def is_user_active(user, now_utc):
             if start_time_str and end_time_str:
                 start_time = time.fromisoformat(str(start_time_str))
                 end_time = time.fromisoformat(str(end_time_str))
-                if not (start_time <= now_local.time() <= end_time):
-                    continue
+                now_t = now_local.time()
+                if start_time <= end_time:
+                    if not (start_time <= now_t <= end_time):
+                        continue
+                else:
+                    # Overnight shift (e.g. 22:00 -> 06:00)
+                    if not (now_t >= start_time or now_t <= end_time):
+                        continue
 
             return True
         except Exception:
@@ -5934,40 +5983,58 @@ def is_user_active(user, now_utc):
     return False
 
 def main():
-    try:
-        now_utc = datetime.now(tz=ZoneInfo("UTC"))
-    except Exception:
-        now_utc = datetime.utcnow()
+    now_utc = datetime.now(timezone.utc)
 
     active_users = []
-    usernames = []
+    tiers = {}
+    tier_order = []
     for user in users:
-        if isinstance(user, str):
-            user = safe_parse_json(user, {})
-        if not isinstance(user, dict):
+        try:
+            if isinstance(user, str):
+                user = safe_parse_json(user, {})
+            if not isinstance(user, dict):
+                continue
+
+            if is_user_active(user, now_utc):
+                uid = str(user.get("userId") or user.get("id") or "").split("::")[0]
+                uname = str(user.get("userName") or user.get("name") or user.get("email") or "")
+                uemail = str(user.get("userEmail") or user.get("email") or "")
+                ulevel = str(user.get("escalationLevel") or user.get("level") or "tier1").strip().lower()
+
+                entry = {
+                    "userId": uid,
+                    "userName": uname,
+                    "email": uemail,
+                    "level": ulevel,
+                }
+                active_users.append(entry)
+                if ulevel not in tiers:
+                    tiers[ulevel] = []
+                    tier_order.append(ulevel)
+                tiers[ulevel].append(entry)
+        except Exception:
             continue
 
-        if is_user_active(user, now_utc):
-            uname = user.get("userName") or user.get("name") or user.get("email") or ""
-            uemail = user.get("userEmail") or user.get("email") or ""
-            ulevel = user.get("escalationLevel") or user.get("level") or "analyst"
+    # Order default tiers first if present, then any custom/team tiers in configured order.
+    default_order = ["tier1", "tier2", "tier3", "manager"]
+    escalation_chain = [t for t in default_order if t in tiers] + [t for t in tier_order if t not in default_order]
 
-            active_users.append({
-                "userName": uname,
-                "email": uemail,
-                "level": ulevel
-            })
-            
-            if uname and uname not in usernames and ulevel != "manager":
-                usernames.append(uname)
-    
+    # Prefer earliest non-manager tier for initial assignment.
     assignee = ""
-    if len(usernames) > 0 and not cur_exec.get("assignee"):
-        assignee = random.choice(usernames)
+    if not cur_exec.get("assignee"):
+        for tier_key in escalation_chain:
+            if tier_key == "manager":
+                continue
+            candidates = [u["userName"] for u in tiers[tier_key] if u.get("userName")]
+            if candidates:
+                assignee = random.choice(candidates)
+                break
 
     print(json.dumps({
         "assign": assignee,
         "all_available": active_users,
+        "tiers": tiers,
+        "escalation_chain": escalation_chain,
     }))
 
 main()
@@ -6273,10 +6340,23 @@ else:
 }
 
 func getConnectToResponderCode() string {
-	return `import json
+	return buildPagerResponderCode(false, "")
+}
+
+func getDynamicEscalateCode(escalateNodeId string) string {
+	return buildPagerResponderCode(true, escalateNodeId)
+}
+
+func buildPagerResponderCode(isEscalationStep bool, escalateNodeId string) string {
+	return fmt.Sprintf(`# \${skip_liquid}\$
+import json
 import os
 import urllib.request
 import urllib.error
+import urllib.parse
+
+IS_ESCALATION_STEP = %s
+ESCALATE_NODE_ID = %q
 
 def safe_parse_json(val, default=None):
     if val is None:
@@ -6304,29 +6384,185 @@ if not isinstance(cur_exec, dict):
 relevant_people = safe_parse_json(r"""$find_relevant_people""", {})
 if not isinstance(relevant_people, dict):
     relevant_people = {}
+if isinstance(relevant_people.get("message"), dict):
+    relevant_people = relevant_people["message"]
+
+base_url = (os.environ.get("BASE_URL") or os.environ.get("SHUFFLE_BACKEND_URL") or "http://shuffle-backend:5001").rstrip("/")
+auth_header = os.environ.get("AUTHORIZATION") or os.environ.get("SHUFFLE_API_KEY") or ""
+exec_id = ""
+try:
+    exec_id = str(getattr(self, "current_execution_id", "") or "")
+    if getattr(self, "url", ""):
+        base_url = str(self.url).rstrip("/")
+    if getattr(self, "authorization", ""):
+        auth_header = str(self.authorization)
+except Exception:
+    pass
+if not exec_id:
+    exec_id = str(os.environ.get("EXECUTIONID") or "")
+
+auth_value = f"Bearer {auth_header}" if auth_header and not auth_header.startswith("Bearer ") else auth_header
+
+# Resolve escalation state (either from recursive $exec callback or initial $connect_to_responder).
+escalation_chain = cur_exec.get("escalation_chain") if isinstance(cur_exec.get("escalation_chain"), list) else []
+if not escalation_chain:
+    escalation_chain = relevant_people.get("escalation_chain") if isinstance(relevant_people.get("escalation_chain"), list) else []
+
+tiers_map = cur_exec.get("tiers") if isinstance(cur_exec.get("tiers"), dict) else {}
+if not tiers_map:
+    tiers_map = relevant_people.get("tiers") if isinstance(relevant_people.get("tiers"), dict) else {}
+
+all_available = cur_exec.get("all_available") if isinstance(cur_exec.get("all_available"), list) else []
+if not all_available:
+    all_available = relevant_people.get("all_available") or []
+
+if not escalation_chain and tiers_map:
+    escalation_chain = [k for k, v in tiers_map.items() if isinstance(v, list) and len(v) > 0]
+
+workflow_id = str(cur_exec.get("workflow_id") or "")
+if not workflow_id and exec_id:
+    try:
+        res_req = urllib.request.Request(
+            f"{base_url}/api/v1/streams/results",
+            data=json.dumps({"execution_id": exec_id, "authorization": auth_header}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": auth_value},
+            method="POST",
+        )
+        with urllib.request.urlopen(res_req, timeout=5) as r:
+            if r.status == 200:
+                exec_obj = safe_parse_json(r.read().decode("utf-8"), {})
+                if isinstance(exec_obj, dict):
+                    wf_obj = exec_obj.get("workflow") if isinstance(exec_obj.get("workflow"), dict) else {}
+                    workflow_id = str(exec_obj.get("workflow_id") or wf_obj.get("id") or "")
+    except Exception:
+        pass
+
+current_step = 0
+prev_notif_id = ""
+
+if IS_ESCALATION_STEP:
+    prev_out = safe_parse_json(r"""$connect_to_responder""", {})
+    if isinstance(prev_out, dict) and isinstance(prev_out.get("message"), dict):
+        prev_out = prev_out["message"]
+    if not isinstance(prev_out, dict):
+        prev_out = {}
+
+    # Recursive callback carries escalation_step & previous_notification_id directly in $exec.
+    if "escalation_step" in cur_exec:
+        try:
+            current_step = int(cur_exec.get("escalation_step") or 0)
+        except Exception:
+            current_step = 0
+        prev_notif_id = str(cur_exec.get("previous_notification_id") or "").strip()
+    else:
+        try:
+            current_step = int(prev_out.get("escalation_step") or 0)
+        except Exception:
+            current_step = 0
+        prev_notif_id = str(prev_out.get("notification_id") or "").strip()
+        if not workflow_id:
+            workflow_id = str(prev_out.get("workflow_id") or "")
+
+    if prev_out.get("read") is True or prev_out.get("acknowledged") is True:
+        print(json.dumps({"success": True, "escalated": False, "read": True, "reason": "Already marked as read"}))
+        exit()
+
+    if prev_notif_id:
+        try:
+            check_url = f"{base_url}/api/v1/notifications/{prev_notif_id}"
+            if exec_id:
+                check_url += f"?execution_id={urllib.parse.quote(exec_id)}"
+            check_req = urllib.request.Request(
+                check_url,
+                headers={"Authorization": auth_value} if auth_value else {},
+                method="GET",
+            )
+            with urllib.request.urlopen(check_req, timeout=5) as resp:
+                if resp.status == 200:
+                    notif_state = safe_parse_json(resp.read().decode("utf-8"), {})
+                    if isinstance(notif_state, dict) and (notif_state.get("read") is True or notif_state.get("acknowledged") is True):
+                        print(json.dumps({
+                            "success": True,
+                            "escalated": False,
+                            "read": True,
+                            "notification_id": prev_notif_id,
+                            "reason": "Notification marked as read by responder",
+                        }))
+                        exit()
+        except Exception:
+            pass
+
+    ds_meta = cur_exec.get("shuffle_datastore") if isinstance(cur_exec.get("shuffle_datastore"), dict) else {}
+    item_key = str(ds_meta.get("key") or "")
+    item_cat = str(ds_meta.get("category") or "")
+    if item_key and item_cat:
+        try:
+            db_res = self.get_key(item_key, category=item_cat)
+            val = db_res.get("value") if isinstance(db_res, dict) else db_res
+            if isinstance(val, str):
+                val = safe_parse_json(val, {})
+            if isinstance(val, dict):
+                status = str(val.get("status") or "").lower()
+                if status in ("resolved", "closed"):
+                    print(json.dumps({"success": True, "escalated": False, "reason": f"Incident already {status}"}))
+                    exit()
+        except Exception:
+            pass
+
+    target_step = current_step + 1
+    if target_step >= len(escalation_chain):
+        print(json.dumps({
+            "success": True,
+            "escalated": False,
+            "reason": "Reached end of dynamic escalation chain",
+            "escalation_step": current_step,
+            "escalation_chain": escalation_chain,
+        }))
+        exit()
+else:
+    target_step = 0
 
 assignee = relevant_people.get("assign") or ""
-all_available = relevant_people.get("all_available") or []
-
 incident = cur_exec.get("incident") or cur_exec.get("data") or cur_exec
 incident_id = str(incident.get("id") or cur_exec.get("execution_id") or "incident-auto")
 incident_title = str(incident.get("title") or incident.get("name") or "On-call Incident Escalation")
 severity = str(incident.get("severity") or "critical").lower()
 
+target_tier = escalation_chain[target_step] if target_step < len(escalation_chain) else ""
 target_user = None
-for u in all_available:
-    if isinstance(u, dict) and (u.get("userName") == assignee or u.get("email") == assignee):
-        target_user = u
-        break
 
-if not target_user and all_available and isinstance(all_available[0], dict):
-    target_user = all_available[0]
+if IS_ESCALATION_STEP:
+    tier_candidates = tiers_map.get(target_tier) or [
+        u for u in all_available if isinstance(u, dict) and str(u.get("level") or "").lower() == str(target_tier).lower()
+    ]
+    if tier_candidates and isinstance(tier_candidates[0], dict):
+        target_user = tier_candidates[0]
+    if not target_user:
+        print(json.dumps({
+            "success": True,
+            "escalated": False,
+            "pager_dispatched": False,
+            "tier": target_tier,
+            "escalation_step": target_step,
+            "reason": f"No active responder in {target_tier}",
+        }))
+        exit()
+else:
+    for u in all_available:
+        if isinstance(u, dict) and (u.get("userName") == assignee or u.get("email") == assignee):
+            target_user = u
+            break
+    if not target_user and target_tier and isinstance(tiers_map.get(target_tier), list) and tiers_map[target_tier]:
+        target_user = tiers_map[target_tier][0]
+    if not target_user and all_available and isinstance(all_available[0], dict):
+        target_user = all_available[0]
 
+target_user_id = str(target_user.get("userId") or "") if target_user else ""
 target_name = (target_user.get("userName") if target_user else "") or assignee or "On-Call Responder"
 target_email = target_user.get("email", "") if target_user else ""
-tier_level = target_user.get("level", "tier1") if target_user else "tier1"
+tier_level = target_tier or (target_user.get("level", "tier1") if target_user else "tier1")
 
-tier_num = 1
+tier_num = target_step + 1
 if "2" in str(tier_level):
     tier_num = 2
 elif "3" in str(tier_level):
@@ -6338,7 +6574,7 @@ pager_payload = {
     "type": "critical" if severity in ["critical", "high"] else "general",
     "incident_id": incident_id,
     "title": f"[{severity.upper()}] {incident_title}",
-    "body": f"Urgent incident assigned to {target_name}. Escalation tier: {tier_level}.",
+    "body": f"Urgent incident {'escalated' if IS_ESCALATION_STEP else 'assigned'} to {target_name}. Escalation tier: {tier_level}.",
     "source": "Shuffle Security Mobile Pager",
     "severity": severity,
     "tier": tier_num,
@@ -6346,12 +6582,14 @@ pager_payload = {
     "target_user": target_name,
     "target_email": target_email,
 }
-
-base_url = os.environ.get("BASE_URL") or os.environ.get("SHUFFLE_BACKEND_URL") or "http://shuffle-backend:5001"
-auth_header = os.environ.get("AUTHORIZATION") or os.environ.get("SHUFFLE_API_KEY") or ""
+if target_user_id:
+    pager_payload["user_id"] = target_user_id
+if exec_id:
+    pager_payload["execution_id"] = exec_id
 
 dispatched = False
 dispatch_error = None
+notification_id = ""
 
 try:
     req = urllib.request.Request(
@@ -6359,25 +6597,78 @@ try:
         data=json.dumps(pager_payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {auth_header}" if auth_header and not auth_header.startswith("Bearer ") else auth_header,
+            "Authorization": auth_value,
         },
         method="POST"
     )
     with urllib.request.urlopen(req, timeout=5) as response:
         if response.status in [200, 201, 204]:
             dispatched = True
+            resp_data = safe_parse_json(response.read().decode("utf-8"), {})
+            if isinstance(resp_data, dict):
+                notification_id = str(resp_data.get("notification_id") or "")
 except Exception as e:
     dispatch_error = str(e)
 
+next_scheduled = False
+if IS_ESCALATION_STEP and dispatched and (target_step + 1) < len(escalation_chain) and workflow_id and ESCALATE_NODE_ID:
+    try:
+        next_arg = {
+            "escalation_step": target_step,
+            "previous_notification_id": notification_id,
+            "escalation_chain": escalation_chain,
+            "tiers": tiers_map,
+            "all_available": all_available,
+            "workflow_id": workflow_id,
+            "incident": incident,
+        }
+        if isinstance(cur_exec.get("shuffle_datastore"), dict):
+            next_arg["shuffle_datastore"] = cur_exec["shuffle_datastore"]
+        exec_url = (
+            f"{base_url}/api/v1/workflows/{urllib.parse.quote(workflow_id)}/execute"
+            f"?source_workflow={urllib.parse.quote(workflow_id)}"
+            f"&source_execution={urllib.parse.quote(exec_id)}"
+            f"&source_auth={urllib.parse.quote(auth_header)}"
+            f"&start={urllib.parse.quote(ESCALATE_NODE_ID)}"
+        )
+        exec_req = urllib.request.Request(
+            exec_url,
+            data=json.dumps({"execution_argument": json.dumps(next_arg)}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": auth_value,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(exec_req, timeout=5) as eresp:
+            if eresp.status in [200, 201, 202]:
+                next_scheduled = True
+    except Exception:
+        pass
+
 print(json.dumps({
     "success": True,
+    "escalated": IS_ESCALATION_STEP,
+    "escalation_step": target_step,
+    "escalation_chain": escalation_chain,
     "connected_person": target_name,
+    "user_id": target_user_id,
     "email": target_email,
     "tier": tier_level,
+    "notification_id": notification_id,
+    "workflow_id": workflow_id,
+    "next_escalation_scheduled": next_scheduled,
     "pager_dispatched": dispatched,
     "dispatch_error": dispatch_error,
     "payload": pager_payload,
-}))`
+}))`, boolToPy(isEscalationStep), escalateNodeId)
+}
+
+func boolToPy(b bool) string {
+	if b {
+		return "True"
+	}
+	return "False"
 }
 
 func getRoutingValidationScript(targetCategory string) string {
@@ -8661,13 +8952,32 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
             raw_region = action.get("targetRegion") or action.get("region") or ""
             resolved_reg, resolved_reg_url = normalize_cloud_region(raw_region_url, raw_region)
             if target_org:
-                raw_ocsf = cur_exec.setdefault("rawOCSF", {})
-                meta = raw_ocsf.setdefault("metadata", {})
-                ext = meta.setdefault("extensions", {})
-                custom_attrs = ext.setdefault("custom_attributes", {})
+                def _ensure_dict(parent, k):
+                    v = parent.get(k)
+                    if isinstance(v, dict):
+                        return v
+                    if isinstance(v, str) and v.strip().startswith("{"):
+                        try:
+                            pv = json.loads(v)
+                            if isinstance(pv, dict):
+                                parent[k] = pv
+                                return pv
+                        except Exception:
+                            pass
+                    d = {}
+                    parent[k] = d
+                    return d
 
-                prev_tenants = [t for t in (custom_attrs.get("_tenants") or []) if isinstance(t, str) and t != target_org]
-                removed_tenants = list(custom_attrs.get("_tenants_removed") or [])
+                had_raw_ocsf = isinstance(cur_exec.get("rawOCSF"), dict)
+                raw_ocsf = _ensure_dict(cur_exec, "rawOCSF")
+                meta = _ensure_dict(raw_ocsf, "metadata")
+                ext = _ensure_dict(meta, "extensions")
+                custom_attrs = _ensure_dict(ext, "custom_attributes")
+
+                raw_prev = custom_attrs.get("_tenants") if isinstance(custom_attrs.get("_tenants"), list) else (cur_exec.get("_tenants") if isinstance(cur_exec.get("_tenants"), list) else [])
+                prev_tenants = [t for t in raw_prev if isinstance(t, str) and t != target_org]
+                raw_rem = custom_attrs.get("_tenants_removed") if isinstance(custom_attrs.get("_tenants_removed"), list) else (cur_exec.get("_tenants_removed") if isinstance(cur_exec.get("_tenants_removed"), list) else [])
+                removed_tenants = list(raw_rem)
                 for pt in prev_tenants:
                     if pt not in removed_tenants:
                         removed_tenants.append(pt)
@@ -8676,8 +8986,14 @@ for rk, m, rule, rule_id, rule_name, rule_priority in rule_order:
                 custom_attrs["_tenants"] = [target_org]
                 custom_attrs["_tenants_removed"] = removed_tenants
                 custom_attrs["_tenants_updated_at"] = now_ms
+                if not had_raw_ocsf:
+                    cur_exec["_tenants"] = [target_org]
+                    cur_exec["_tenants_removed"] = removed_tenants
 
-                suggs = custom_attrs.setdefault("routing_suggestions", [])
+                suggs = custom_attrs.get("routing_suggestions")
+                if not isinstance(suggs, list):
+                    suggs = []
+                    custom_attrs["routing_suggestions"] = suggs
                 already = any(s.get("ruleId") == rule_id and s.get("status") in ("pending", "moved") for s in suggs if isinstance(s, dict))
                 target_label = target_org_name or target_org
                 if not already:
