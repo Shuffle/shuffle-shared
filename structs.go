@@ -2005,9 +2005,10 @@ type Notification struct {
 	Id                string   `json:"id" datastore:"id"`
 	ReferenceUrl      string   `json:"reference_url" datastore:"reference_url,noindex"`
 	OrgNotificationId string   `json:"org_notification_id" datastore:"org_notification_id"`
-	Dismissable       bool     `json:"dismissable" datastore:"dismissable"`
-	Personal          bool     `json:"personal" datastore:"personal"`
-	Read              bool     `json:"read" datastore:"read"`
+	Dismissable       bool                    `json:"dismissable" datastore:"dismissable"`
+	Personal          bool                    `json:"personal" datastore:"personal"`
+	Read              bool                    `json:"read" datastore:"read"`
+	ReadHistory       []NotificationReadEntry `json:"read_history,omitempty" datastore:"read_history,noindex"`
 
 	ModifiedBy    string `json:"modified_by" datastore:"modified_by"`
 	Ignored       bool   `json:"ignored" datastore:"ignored"`
@@ -2022,6 +2023,11 @@ type Notification struct {
 
 	Severity string `json:"severity" datastore:"severity"`
 	Origin   string `json:"origin" datastore:"origin"`
+}
+
+type NotificationReadEntry struct {
+	UserId    string `json:"user_id" datastore:"user_id"`
+	Timestamp int64  `json:"timestamp" datastore:"timestamp"`
 }
 
 type NotificationCached struct {
