@@ -4966,17 +4966,59 @@ func TestDatastoreEnrichmentsTagsRevisionsSuborgAndTimeout(t *testing.T) {
 		t.Fatalf("expected SetDatastoreKeyMeta to filter 'none' tag and update list cache, got err=%v, list=%+v", err, listedAfterMeta)
 	}
 
-	// 3. Revisions: SetDatastoreKeyRevision & GetDatastoreRevisions
+	// 3. Revisions: SetDatastoreKeyRevision & GetDatastoreRevisions (with 10s throttle + sameValue skip)
+	time.Sleep(50 * time.Millisecond)
+	revisionsCacheKey := fmt.Sprintf("org_cache_revisions_%s_%s_%s", "ioc_host_1", "enrich_cat", datastoreTestOrg)
+	DeleteCache(ctx, revisionsCacheKey)
+	initialRevisions, err := GetDatastoreRevisions(ctx, "ioc_host_1", "enrich_cat", datastoreTestOrg)
+	if err != nil {
+		t.Fatalf("GetDatastoreRevisions(initial) failed: %v", err)
+	}
+	beforeCount := len(initialRevisions)
+
+	throttleKey := fmt.Sprintf("org_cache_revision_throttle_%s_%s_%s", datastoreTestOrg, "enrich_cat", "ioc_host_1")
+	DeleteCache(ctx, throttleKey)
 	if err := SetDatastoreKeyRevision(ctx, *k1); err != nil {
 		t.Fatalf("SetDatastoreKeyRevision(k1) failed: %v", err)
 	}
-	k3.Edited = k1.Edited + 10
+	// Immediate second write within 10s should be throttled
 	if err := SetDatastoreKeyRevision(ctx, *k3); err != nil {
-		t.Fatalf("SetDatastoreKeyRevision(k3) failed: %v", err)
+		t.Fatalf("SetDatastoreKeyRevision(k3 throttled) failed: %v", err)
 	}
+	DeleteCache(ctx, revisionsCacheKey)
 	revisions, err := GetDatastoreRevisions(ctx, "ioc_host_1", "enrich_cat", datastoreTestOrg)
-	if err != nil || len(revisions) < 2 {
-		t.Fatalf("expected at least 2 revisions for ioc_host_1, got err=%v, len=%d", err, len(revisions))
+	if err != nil || len(revisions) != beforeCount+1 {
+		t.Fatalf("expected %d revisions while throttled within 10s, got err=%v, len=%d", beforeCount+1, err, len(revisions))
+	}
+
+	// Simulate >10s elapsed since last revision and verify next revision is stored
+	_ = SetCache(ctx, throttleKey, []byte(fmt.Sprintf("%d", time.Now().Unix()-11)), 1)
+	if err := SetDatastoreKeyRevision(ctx, *k3); err != nil {
+		t.Fatalf("SetDatastoreKeyRevision(k3 after delay) failed: %v", err)
+	}
+	DeleteCache(ctx, revisionsCacheKey)
+	revisions, err = GetDatastoreRevisions(ctx, "ioc_host_1", "enrich_cat", datastoreTestOrg)
+	if err != nil || len(revisions) != beforeCount+2 {
+		t.Fatalf("expected %d revisions for ioc_host_1, got err=%v, len=%d", beforeCount+2, err, len(revisions))
+	}
+
+	// Writing the exact same Value via SetDatastoreKeyBulk should not create a revision even after delay
+	_ = SetCache(ctx, throttleKey, []byte(fmt.Sprintf("%d", time.Now().Unix()-11)), 1)
+	if _, err := SetDatastoreKeyBulk(ctx, []CacheKeyData{
+		{
+			OrgId:    datastoreTestOrg,
+			Key:      "ioc_host_1",
+			Category: "enrich_cat",
+			Value:    k3.Value,
+		},
+	}); err != nil {
+		t.Fatalf("sameValue SetDatastoreKeyBulk failed: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	DeleteCache(ctx, revisionsCacheKey)
+	revisionsAfterSame, err := GetDatastoreRevisions(ctx, "ioc_host_1", "enrich_cat", datastoreTestOrg)
+	if err != nil || len(revisionsAfterSame) != len(revisions) {
+		t.Fatalf("expected no new revision on sameValue write, got err=%v, before=%d, after=%d", err, len(revisions), len(revisionsAfterSame))
 	}
 
 	// 4. SuborgDistribution via HandleCacheConfig and parent-to-child GetAllCacheKeys inheritance
