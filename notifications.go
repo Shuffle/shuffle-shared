@@ -452,11 +452,8 @@ func RecordPagerNotification(ctx context.Context, req NotificationRequest, targe
 
 	bucketDesc := fmt.Sprintf("Pager (%s) delivered to %d/%d device(s)", pushType, successCount, totalTargets)
 	tags := mergeNotificationTags(nil, "pager", fmt.Sprintf("push:%s", pushType), fmt.Sprintf("devices:%d/%d", successCount, totalTargets))
-	isRead := successCount > 0
-	modifiedBy := ""
-	if isRead {
-		modifiedBy = "pager_push"
-	}
+	isRead := false
+	modifiedBy := "pager_push"
 
 	notifications, _ := GetUserNotifications(ctx, userId)
 	now := int64(time.Now().Unix())
@@ -893,6 +890,10 @@ func HandleMarkAsRead(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	notification.ModifiedBy = user.Username
+	notification.ReadHistory = append(notification.ReadHistory, NotificationReadEntry{
+		UserId:    user.Id,
+		Timestamp: time.Now().Unix(),
+	})
 
 	// Look for the "disabled" query in the url
 	if request.URL.Query().Get("disabled") == "true" {
@@ -917,6 +918,102 @@ func HandleMarkAsRead(resp http.ResponseWriter, request *http.Request) {
 	resp.Write([]byte(`{"success": true}`))
 
 	return
+}
+
+// HandleGetNotification returns a single notification's status (including read state).
+// Supports both user API authentication and workflow execution bearer authentication.
+func HandleGetNotification(resp http.ResponseWriter, request *http.Request) {
+	cors := HandleCors(resp, request)
+	if cors {
+		return
+	}
+	resp.Header().Set("Content-Type", "application/json")
+
+	var notifId string
+	location := strings.Split(strings.Split(request.URL.String(), "?")[0], "/")
+	if len(location) > 4 && location[1] == "api" {
+		notifId = location[4]
+	}
+	if len(notifId) != 36 {
+		resp.WriteHeader(400)
+		resp.Write([]byte(`{"success": false, "reason": "Badly formatted ID"}`))
+		return
+	}
+
+	ctx := GetContext(request)
+	var authUser User
+	var execOrgId string
+	isExecAuth := false
+
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		execId := strings.TrimSpace(request.URL.Query().Get("execution_id"))
+		if len(execId) == 0 {
+			execId = strings.TrimSpace(request.Header.Get("X-Execution-Id"))
+		}
+		if len(execId) == 0 {
+			resp.WriteHeader(401)
+			resp.Write([]byte(`{"success": false, "reason": "Unauthorized"}`))
+			return
+		}
+		exec, execErr := GetWorkflowExecution(ctx, execId)
+		if execErr != nil || exec == nil {
+			resp.WriteHeader(401)
+			resp.Write([]byte(`{"success": false, "reason": "Invalid execution_id"}`))
+			return
+		}
+		authHeader := strings.TrimSpace(request.Header.Get("Authorization"))
+		authParts := strings.SplitN(authHeader, " ", 2)
+		if len(authParts) != 2 || authParts[0] != "Bearer" || len(strings.TrimSpace(exec.Authorization)) == 0 || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(authParts[1])), []byte(exec.Authorization)) != 1 {
+			resp.WriteHeader(403)
+			resp.Write([]byte(`{"success": false, "reason": "Forbidden"}`))
+			return
+		}
+		isExecAuth = true
+		execOrgId = strings.TrimSpace(exec.ExecutionOrg)
+		if len(execOrgId) == 0 {
+			execOrgId = strings.TrimSpace(exec.OrgId)
+		}
+		if len(execOrgId) == 0 {
+			execOrgId = strings.TrimSpace(exec.Workflow.OrgId)
+		}
+	} else {
+		authUser = user
+	}
+
+	notification, err := GetNotification(ctx, notifId)
+	if err != nil || notification == nil {
+		resp.WriteHeader(404)
+		resp.Write([]byte(`{"success": false, "reason": "Notification not found"}`))
+		return
+	}
+
+	if isExecAuth {
+		if len(execOrgId) == 0 || len(notification.OrgId) == 0 || notification.OrgId != execOrgId {
+			resp.WriteHeader(403)
+			resp.Write([]byte(`{"success": false, "reason": "Forbidden"}`))
+			return
+		}
+	} else if notification.Personal {
+		if len(authUser.Id) == 0 || notification.UserId != authUser.Id {
+			resp.WriteHeader(403)
+			resp.Write([]byte(`{"success": false, "reason": "Forbidden"}`))
+			return
+		}
+	} else if len(authUser.ActiveOrg.Id) == 0 || notification.OrgId != authUser.ActiveOrg.Id {
+		resp.WriteHeader(403)
+		resp.Write([]byte(`{"success": false, "reason": "Forbidden"}`))
+		return
+	}
+
+	respBytes, _ := json.Marshal(map[string]interface{}{
+		"success":      true,
+		"read":         notification.Read,
+		"read_history": notification.ReadHistory,
+		"notification": notification,
+	})
+	resp.WriteHeader(200)
+	resp.Write(respBytes)
 }
 
 func isPersonalNotificationRequest(request *http.Request) bool {
@@ -990,6 +1087,10 @@ func HandleClearNotifications(resp http.ResponseWriter, request *http.Request) {
 		}
 
 		notification.ModifiedBy = user.Username
+	notification.ReadHistory = append(notification.ReadHistory, NotificationReadEntry{
+		UserId:    user.Id,
+		Timestamp: time.Now().Unix(),
+	})
 		err = markNotificationRead(ctx, &notification)
 		if err != nil {
 			log.Printf("[WARNING] Failed updating notification %s (%s) to read (clear): %s", notification.Title, notification.Id, err)
