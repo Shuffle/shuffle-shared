@@ -15478,6 +15478,7 @@ type bulkCacheKeyResult struct {
 	cacheData          CacheKeyData
 	cacheId            string
 	previousRecipients []string
+	sameValue          bool
 }
 
 // Used for cache for individual organizations
@@ -15881,6 +15882,7 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 				cacheData:          plaintextCacheData,
 				cacheId:            newCacheId,
 				previousRecipients: previousRecipients,
+				sameValue:          sameValue,
 			}
 		}(cacheData, index)
 	}
@@ -15929,20 +15931,22 @@ func SetDatastoreKeyBulk(ctx context.Context, allKeys []CacheKeyData) ([]Datasto
 		committedResults = append(committedResults, res)
 	}
 
-	for _, cacheData := range newArray {
-		go SetDatastoreKeyRevision(context.Background(), cacheData)
+	for _, res := range committedResults {
+		if !res.sameValue {
+			go SetDatastoreKeyRevision(context.Background(), res.storeData)
+		}
 
 		// Only update stats on the first run (?) as changes are inevitable
 		existed := false
 		for _, existing := range existingInfo {
-			if existing.Key == cacheData.Key && existing.Existed {
+			if existing.Key == res.storeData.Key && existing.Existed {
 				existed = true
 				break
 			}
 		}
 
 		if !existed {
-			UpdateDetectionStats(context.Background(), cacheData)
+			UpdateDetectionStats(context.Background(), res.storeData)
 		}
 	}
 
@@ -16429,6 +16433,8 @@ func GetDatastoreRevisions(ctx context.Context, key, category, orgId string) ([]
 	return datastoreKeys, nil
 }
 
+const datastoreRevisionDelaySeconds int64 = 10
+
 func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error {
 	nameKey := "org_cache_revisions"
 	timeNow := int64(time.Now().Unix())
@@ -16436,6 +16442,24 @@ func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error 
 	cacheData.RevisionId = uuid.NewV4().String()
 	if cacheData.Created == 0 {
 		cacheData.Created = timeNow
+	}
+
+	cacheData.Category = strings.ReplaceAll(strings.ToLower(cacheData.Category), " ", "_")
+
+	// Test just for protected category (for now)
+	if cacheData.Category == "protected" {
+		return errors.New("Not storing revisions for protected category keys")
+	}
+
+	throttleKey := fmt.Sprintf("org_cache_revision_throttle_%s_%s_%s", cacheData.OrgId, cacheData.Category, cacheData.Key)
+	if cachedTs, err := GetCache(ctx, throttleKey); err == nil {
+		if cachedBytes, ok := cachedTs.([]byte); ok {
+			if lastTs, parseErr := strconv.ParseInt(string(cachedBytes), 10, 64); parseErr == nil {
+				if timeNow-lastTs < datastoreRevisionDelaySeconds {
+					return nil
+				}
+			}
+		}
 	}
 
 	cacheId := fmt.Sprintf("%s_%s", cacheData.OrgId, cacheData.Key)
@@ -16456,13 +16480,6 @@ func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error 
 		cacheData.PublicAuthorization = uuid.NewV4().String()
 	}
 
-	cacheData.Category = strings.ReplaceAll(strings.ToLower(cacheData.Category), " ", "_")
-
-	// Test just for protected category (for now)
-	if cacheData.Category == "protected" {
-		return errors.New("Not storing revisions for protected category keys")
-	}
-
 	// New struct, to not add body, author etc
 	data, err := json.Marshal(cacheData)
 	if err != nil {
@@ -16481,6 +16498,10 @@ func SetDatastoreKeyRevision(ctx context.Context, cacheData CacheKeyData) error 
 			log.Printf("[ERROR] Error setting datastore key revision for '%s' in category '%s: %s", cacheId, cacheData.Category, err)
 			return err
 		}
+	}
+
+	if err := SetCache(ctx, throttleKey, []byte(strconv.FormatInt(timeNow, 10)), 1); err != nil {
+		log.Printf("[WARNING] Failed setting revision throttle cache for '%s': %s", throttleKey, err)
 	}
 
 	if project.CacheDb {
