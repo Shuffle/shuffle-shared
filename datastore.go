@@ -2815,7 +2815,7 @@ func getSecurityRecord(request *http.Request, category, id string) (map[string]i
 	key := CacheKeyData{}
 	record := map[string]interface{}{}
 	if err := json.Unmarshal(body, &key); err != nil || json.Unmarshal([]byte(key.Value), &record) != nil {
-		return nil, 404, []byte(fmt.Sprintf(`{"success": false, "reason": "Record '%s' not found or not JSON"}`, id))
+		return nil, 404, []byte(failureJSON(fmt.Sprintf("Record '%s' not found or not JSON", id)))
 	}
 	return record, code, body
 }

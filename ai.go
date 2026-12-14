@@ -8458,8 +8458,12 @@ type builderApproval struct {
 func isBuilderAppTool(tool string) bool {
 	lowerTool := strings.ToLower(tool)
 	normalizedTool := normalizeAgentToolName(tool)
-	return len(normalizedTool) == 0 ||
-		normalizedTool == "shuffle workflows builder" || normalizedTool == "shuffle apps" || normalizedTool == "shuffles app management" ||
+	if len(normalizedTool) == 0 {
+		// No tool is not the builder: fail closed, so the step goes through the approval checks
+		return false
+	}
+
+	return normalizedTool == "shuffle workflows builder" || normalizedTool == "shuffle apps" || normalizedTool == "shuffles app management" ||
 		strings.Contains(lowerTool, "de4ef2287bd41b9d5563e39989643ee6") || strings.Contains(lowerTool, "7db43ccd25261967b095cfbd467a75cc") || strings.Contains(lowerTool, "9f05339c05f9aaca4eeb35e6f13e41e6")
 }
 
@@ -8603,6 +8607,9 @@ func builderApprovalScope(decision AgentDecision, appKey, appName, authId string
 
 	account := appKey + "|" + authId
 	if entry == nil {
+		if len(strings.TrimSpace(appName)) == 0 {
+			appName = "(app picked by Shuffle)"
+		}
 		allFields, _ := json.Marshal(approvalTargets(decision.Fields))
 		body := approvalFieldValue(decision.Fields, "body")
 		return "exact", "exact:" + account + "|" + strings.ToLower(decision.Action) + "|" + shortApprovalHash(string(allFields)+body), fmt.Sprintf("This exact %s %s call.", appName, decision.Action)
@@ -8797,7 +8804,7 @@ func isConfiguredAgentTool(configuredTools []string, tool string) bool {
 }
 
 func builderApprovalRefusal(approval builderApproval) string {
-	return fmt.Sprintf(`{"success": false, "reason": "The user denied this earlier in this chat (%s). Don't run it again, and don't use another tool or action to do the same thing. Ask the user what to do instead, or finish."}`, strings.ReplaceAll(approval.Covers, `"`, `'`))
+	return failureJSON(fmt.Sprintf("The user denied this earlier in this chat (%s). Don't run it again, and don't use another tool or action to do the same thing. Ask the user what to do instead, or finish.", approval.Covers))
 }
 
 // The model follows the action list it is shown over the rules text, so the old whole-app summaries

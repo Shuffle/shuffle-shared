@@ -2356,6 +2356,11 @@ func agentToolMatchesApp(tool string, app WorkflowApp) bool {
 
 // The installed app a decision's tool names: cache, then the org's apps, then search, then by name
 func resolveAgentDecisionApp(ctx context.Context, execution WorkflowExecution, minUser User, tool string) (WorkflowApp, bool) {
+	// No name names no app. Without this, a public search for "" could return some unrelated app.
+	if len(normalizeAgentToolName(tool)) == 0 {
+		return WorkflowApp{}, false
+	}
+
 	cacheKey := fmt.Sprintf("agent_app_slug_%s_%s", execution.ExecutionOrg, strings.ToLower(tool))
 
 	if project.CacheDb {
@@ -3088,11 +3093,19 @@ func isAgentDecisionApproved(decision AgentDecision) bool {
 	return false
 }
 
+// {"success": false, "reason": ...} as JSON. Marshalled, so quotes, backslashes and newlines
+// in the reason can't break the JSON the model or the UI reads.
+func failureJSON(reason string) string {
+	marshalled, err := json.Marshal(ResultChecker{Success: false, Reason: reason})
+	if err != nil {
+		return `{"success": false}`
+	}
+	return string(marshalled)
+}
+
 // Sent back to the model when it calls an app without saying which action
 func missingActionReason(tool string) string {
-	reason := fmt.Sprintf("Nothing was run: the call to '%s' had no action. Call it again with the action name in \"action\" (from get_action or search_actions), e.g. execute_python for Shuffle Tools.", tool)
-	marshalled, _ := json.Marshal(map[string]interface{}{"success": false, "reason": reason})
-	return string(marshalled)
+	return failureJSON(fmt.Sprintf("Nothing was run: the call to '%s' had no action. Call it again with the action name in \"action\" (from get_action or search_actions), e.g. execute_python for Shuffle Tools.", tool))
 }
 
 // True if an app lookup (search_actions or get_action) in this run returned the
@@ -3285,7 +3298,7 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 		} else if addedNodes := countBuilderActionNodesAdded(decision); isBuilderAppTool(decision.Tool) && addedNodes > 1 {
 			// One action node per update, so each node is tested on real data before the next is built
 			decision.RunDetails.Status = "FAILURE"
-			decision.RunDetails.RawResponse = fmt.Sprintf(`{"success": false, "reason": "Nothing was changed. This update adds %d action nodes; add ONE action node per put_agent_update (its branch and set_start_node can go with it). Then test that node by calling its app action with the same parameters on real data, and build the next node from that output. Triggers don't count towards the limit."}`, addedNodes)
+			decision.RunDetails.RawResponse = failureJSON(fmt.Sprintf("Nothing was changed. This update adds %d action nodes; add ONE action node per put_agent_update (its branch and set_start_node can go with it). Then test that node by calling its app action with the same parameters on real data, and build the next node from that output. Triggers don't count towards the limit.", addedNodes))
 		} else if approval.Mode == "refuse" {
 			log.Printf("[INFO][%s] AI Agent: refusing decision %s (%s / %s): the user denied scope %s earlier", execution.ExecutionId, decision.RunDetails.Id, decision.Tool, decision.Action, approval.Scope)
 			decision.ApprovalRequired = false

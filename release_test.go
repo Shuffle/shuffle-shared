@@ -5176,3 +5176,37 @@ func TestTruncateUTF8(t *testing.T) {
 		t.Fatalf("catalogTruncate returned invalid text")
 	}
 }
+
+// ---- Failure JSON and steps without a tool ----
+
+func TestFailureJSONAndEmptyToolApproval(t *testing.T) {
+	tricky := `quote " backslash \ newline
+end`
+	for _, raw := range []string{
+		failureJSON(tricky),
+		builderApprovalRefusal(builderApproval{Covers: tricky}),
+		missingActionReason(tricky),
+	} {
+		parsed := ResultChecker{}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil || parsed.Success || !strings.Contains(parsed.Reason, tricky) {
+			t.Fatalf("not valid failure JSON keeping the reason: %s (%v)", raw, err)
+		}
+	}
+
+	// A step with no tool is not a builder step: it must not skip approval
+	if isBuilderAppTool("") || isBuilderAppTool("   ") {
+		t.Fatalf("empty tool treated as the builder")
+	}
+	step := AgentDecision{Tool: "", Action: "send_message", RunDetails: AgentDecisionRunDetails{Id: "d1"}}
+	kind, scope, covers := builderApprovalScope(step, "", "", "", nil, "")
+	if kind == "builder" || strings.Contains(covers, "  ") {
+		t.Fatalf("empty tool got kind %q, covers %q", kind, covers)
+	}
+	if mode, _ := decideBuilderApproval(nil, step, kind, scope); mode != "ask" {
+		t.Fatalf("empty tool step should ask, got %s", mode)
+	}
+
+	if _, found := resolveAgentDecisionApp(context.Background(), WorkflowExecution{}, User{}, "  "); found {
+		t.Fatalf("empty tool resolved to an app")
+	}
+}
