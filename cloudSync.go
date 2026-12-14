@@ -2349,9 +2349,15 @@ func getAgentOrgUser(ctx context.Context, execution WorkflowExecution) User {
 	return minUser
 }
 
+// A tool names an app by its name, its ID, or its name with underscores for spaces (e.g. google_sheets)
 func agentToolMatchesApp(tool string, app WorkflowApp) bool {
 	toolLower := strings.ToLower(tool)
-	return strings.ToLower(app.Name) == toolLower || strings.ToLower(app.ID) == toolLower || strings.ReplaceAll(strings.ToLower(app.Name), " ", "") == strings.ReplaceAll(toolLower, "_", "")
+	appName := strings.ToLower(app.Name)
+	if appName == toolLower || strings.ToLower(app.ID) == toolLower {
+		return true
+	}
+
+	return strings.ReplaceAll(appName, " ", "") == strings.ReplaceAll(toolLower, "_", "")
 }
 
 // The installed app a decision's tool names: cache, then the org's apps, then search, then by name
@@ -2619,7 +2625,15 @@ func buildDirectAppAction(ctx context.Context, resolvedApp WorkflowApp, actionNa
 }
 
 // Sends an agent's direct app call to /api/v1/apps/{id}/run with the agent run's auth
-func sendDirectAppAction(execution WorkflowExecution, decision AgentDecision, resolvedAppId, resolvedAppName string, action Action, actionBytes []byte, foundEnv string, selectedDelay int64) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
+func sendDirectAppAction(
+	execution WorkflowExecution,
+	decision AgentDecision,
+	resolvedAppId, resolvedAppName string,
+	action Action,
+	actionBytes []byte,
+	foundEnv string,
+	selectedDelay int64,
+) (rawResult []byte, debugUrl string, appName string, categoryLabels []string, actionName string, err error) {
 	baseURL := getBackendBaseUrl()
 
 	toolTimeout := 30
@@ -3130,7 +3144,8 @@ func getBuilderLookupReadyApps(decisions []AgentDecision) []AppActionResponse {
 	ready := []AppActionResponse{}
 	seen := map[string]bool{}
 	add := func(app AppActionResponse) {
-		if len(app.AppID) == 0 || seen[app.AppID] || !(app.Authenticated || !app.AuthenticationRequired) {
+		callable := app.Authenticated || !app.AuthenticationRequired
+		if len(app.AppID) == 0 || seen[app.AppID] || !callable {
 			return
 		}
 		seen[app.AppID] = true

@@ -7792,7 +7792,7 @@ func findExplicitTotal(v interface{}, depth int) (interface{}, bool) {
 // Every past decision goes back to the model on every turn, so one 200k-character API response
 // is paid for on every later turn. The prompt copy keeps the structure (all keys, the first list
 // items, the start of long strings) within a budget; the stored decision keeps the full output.
-// ponytail: fixed budgets by age, tune agentHistoryRecent* if the model needs more of old results
+// Budgets are fixed by step age. Raise agentHistoryRecent* if the model needs more of older results.
 const (
 	agentHistoryRecentSteps  = 3
 	agentHistoryLatestBudget = 16000 // the step the agent is reading now
@@ -8055,12 +8055,20 @@ func parseAgentSkill(dir string) (agentSkill, error) {
 		Body:        strings.TrimSpace(parts[2]),
 	}
 
-	fs.WalkDir(agentSkillFiles, pathpkg.Join("skills", dir, "references"), func(filePath string, entry fs.DirEntry, err error) error {
-		if err == nil && !entry.IsDir() {
+	walkErr := fs.WalkDir(agentSkillFiles, pathpkg.Join("skills", dir, "references"), func(filePath string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
 			skill.Resources = append(skill.Resources, strings.TrimPrefix(filePath, pathpkg.Join("skills", dir)+"/"))
 		}
 		return nil
 	})
+
+	// A skill without a references folder is fine
+	if walkErr != nil && !errors.Is(walkErr, fs.ErrNotExist) {
+		log.Printf("[WARNING] Failed listing the references of agent skill %s: %s", dir, walkErr)
+	}
 
 	return skill, nil
 }
@@ -8418,8 +8426,8 @@ You MUST use this exact workflow_id in every single put_agent_update operation. 
 <End of Available Apps>`, workflowIdLine, string(appsJson))
 
 	requiredApps := resolveAllowedApps(ctx, execution, user.ActiveOrg.Id, []string{
-		"app:7db43ccd25261967b095cfbd467a75cc:shuffle_apps",
-		"app:de4ef2287bd41b9d5563e39989643ee6:shuffle_workflows_builder",
+		fmt.Sprintf("app:%s:%s", shuffleAppsAppId, shuffleAppsAppName),
+		fmt.Sprintf("app:%s:%s", workflowBuilderAppId, strings.ToLower(workflowBuilderAppName)),
 	}, "shuffle-security_workflows", "build-workflows")
 
 	permissionsPolicy := buildAgentPermissionsPolicy(ctx, user.ActiveOrg.Id, "build-workflows")
@@ -8463,8 +8471,17 @@ func isBuilderAppTool(tool string) bool {
 		return false
 	}
 
-	return normalizedTool == "shuffle workflows builder" || normalizedTool == "shuffle apps" || normalizedTool == "shuffles app management" ||
-		strings.Contains(lowerTool, "de4ef2287bd41b9d5563e39989643ee6") || strings.Contains(lowerTool, "7db43ccd25261967b095cfbd467a75cc") || strings.Contains(lowerTool, "9f05339c05f9aaca4eeb35e6f13e41e6")
+	switch normalizedTool {
+	case "shuffle workflows builder", "shuffle apps", "shuffles app management":
+		return true
+	}
+
+	for _, appId := range []string{workflowBuilderAppId, shuffleAppsAppId, appManagementAppId} {
+		if strings.Contains(lowerTool, appId) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAgentDecisionDenied(decision AgentDecision) bool {
@@ -8513,7 +8530,7 @@ func rawEmailRecipients(raw string) []string {
 }
 
 // Where a write goes: every non-body param (path and query), plus target-like body fields.
-// ponytail: name heuristic; fix misses in catalogReviewedSafety-style overrides if an app needs it.
+// Targets are found by field name. If an app's target field is missed, add an override like catalogReviewedSafety.
 func approvalTargets(fields []Valuereplace) []string {
 	targets := []string{}
 	for _, field := range fields {
@@ -8662,10 +8679,13 @@ func decideBuilderApproval(history []AgentDecision, current AgentDecision, kind,
 		if sameScope && isAgentDecisionDenied(earlier) {
 			return "refuse", ""
 		}
-		if (sameScope || (len(writePrefix) > 0 && strings.HasPrefix(earlier.RunDetails.ApprovalScope, writePrefix))) && isAgentDecisionApproved(earlier) {
+		coveredByWrite := len(writePrefix) > 0 && strings.HasPrefix(earlier.RunDetails.ApprovalScope, writePrefix)
+		if (sameScope || coveredByWrite) && isAgentDecisionApproved(earlier) {
 			granted = true
 		}
-		if sameScope && earlier.RunDetails.StartedAt > 0 && (lastAttempt == nil || earlier.RunDetails.StartedAt >= lastAttempt.RunDetails.StartedAt) {
+
+		isLatestAttempt := lastAttempt == nil || earlier.RunDetails.StartedAt >= lastAttempt.RunDetails.StartedAt
+		if sameScope && earlier.RunDetails.StartedAt > 0 && isLatestAttempt {
 			lastAttempt = &history[i]
 		}
 	}
@@ -8725,7 +8745,7 @@ func builderRunFingerprint(ctx context.Context, execution WorkflowExecution, dec
 	return workflowId + ":" + shortApprovalHash(strings.Join(parts, "\n"))
 }
 
-// ponytail: the org's first defined auth for the app, as the direct call's (disabled) auth lookup would pick.
+// Uses the org's first defined auth for the app, the one the direct app call would pick.
 // Two accounts for one app share a scope until the call layer reports which auth it actually used.
 func getAgentAppAuthId(ctx context.Context, orgId string, app WorkflowApp) string {
 	auths, err := GetAllWorkflowAppAuth(ctx, orgId)
@@ -8837,8 +8857,6 @@ func isRetiredBuilderAction(name string) bool {
 	return strings.Contains(normalized, "actionssummary") || strings.Contains(normalized, "appssummary") || strings.Contains(normalized, "appsummary")
 }
 
-// The app management tool only duplicates Shuffle Apps' lookups, which search_actions replaced
-const appManagementAppId = "9f05339c05f9aaca4eeb35e6f13e41e6"
 
 // Ready apps from this run's app lookups, as "app:<id>:<name>" tool entries for the agent's tool list
 func getBuilderReadyAppTools(ctx context.Context, execution WorkflowExecution, startNodeId string) []string {
@@ -18512,7 +18530,7 @@ func ValidateURLandModel(aiRequestUrl string, currentModel string) (string, stri
 // native Anthropic endpoint (:streamRawPredict, Messages API), not the OpenAI-compatible
 // endpoints/openapi one, so this transport rewrites chat/completions requests and translates
 // the SSE stream back. Enabled by AI_MODEL=anthropic/<model> (e.g. anthropic/claude-haiku-5-5).
-// ponytail: text-only (no tool calls / images) — that's all RunAiQuery sends today.
+// Text only (no tool calls or images), which is all RunAiQuery sends.
 
 type vertexAnthropicTransport struct{}
 
@@ -18584,7 +18602,10 @@ func openaiToAnthropicBody(in []byte) (string, []byte, error) {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			}{}
-			json.Unmarshal(m.Content, &parts)
+			if err := json.Unmarshal(m.Content, &parts); err != nil {
+				// Neither text nor text parts (e.g. null content): nothing to send
+				continue
+			}
 			for _, p := range parts {
 				text += p.Text
 			}

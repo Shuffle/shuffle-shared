@@ -5210,3 +5210,30 @@ end`
 		t.Fatalf("empty tool resolved to an app")
 	}
 }
+
+// ---- Tool name matching after the split into named checks ----
+
+func TestBuilderToolAndAppMatching(t *testing.T) {
+	for _, tool := range []string{"shuffle_workflows_builder", "Shuffle Apps", "app:" + workflowBuilderAppId + ":x", shuffleAppsAppId, appManagementAppId} {
+		if !isBuilderAppTool(tool) {
+			t.Errorf("%q should be a builder tool", tool)
+		}
+	}
+	if isBuilderAppTool("gmail") || isBuilderAppTool(shuffleIncidentsAppId) {
+		t.Errorf("third-party or record apps treated as builder tools")
+	}
+
+	app := WorkflowApp{ID: "abc123", Name: "Google Sheets"}
+	for _, tool := range []string{"google sheets", "ABC123", "google_sheets"} {
+		if !agentToolMatchesApp(tool, app) {
+			t.Errorf("%q should match %s", tool, app.Name)
+		}
+	}
+	if agentToolMatchesApp("google", app) {
+		t.Errorf("partial name matched")
+	}
+
+	if row := catalogAppRow(app, false, true); row.ConnectURL != "/apps/abc123" || !row.OrgApp || row.Ready {
+		t.Errorf("unexpected row: %+v", row)
+	}
+}

@@ -2336,7 +2336,7 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if _, err := HandleApiAuthentication(resp, request); err != nil {
-		writeSecurityRecords(resp, 401, map[string]interface{}{"success": false, "reason": "Authentication failed"})
+		writeJSONReason(resp, 401, "Authentication failed")
 		return
 	}
 
@@ -2347,7 +2347,7 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 	}{}
 	body, _ := ioutil.ReadAll(request.Body)
 	if json.Unmarshal(body, &input) != nil || len(strings.TrimSpace(input.Filename)) == 0 {
-		writeSecurityRecords(resp, 400, map[string]interface{}{"success": false, "reason": `Send {"filename": "...", "content": "...", "namespace": "optional"}`})
+		writeJSONReason(resp, 400, `Send {"filename": "...", "content": "...", "namespace": "optional"}`)
 		return
 	}
 
@@ -2357,10 +2357,11 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 		Success bool   `json:"success"`
 		Id      string `json:"id"`
 	}{}
-	if json.Unmarshal(createResp, &created); code >= 300 || !created.Success || len(created.Id) == 0 {
-		resp.Header().Set("Content-Type", "application/json")
-		resp.WriteHeader(code)
-		resp.Write(createResp)
+	if err := json.Unmarshal(createResp, &created); err != nil {
+		log.Printf("[WARNING] Unexpected response creating text file %s: %s", input.Filename, err)
+	}
+	if code >= 300 || !created.Success || len(created.Id) == 0 {
+		writeJSONBody(resp, code, createResp)
 		return
 	}
 
@@ -2369,7 +2370,7 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 	part, err := writer.CreateFormFile("shuffle_file", strings.TrimSpace(input.Filename))
 	if err != nil {
 		log.Printf("[ERROR] Failed creating upload form for text file %s: %s", created.Id, err)
-		writeSecurityRecords(resp, 500, map[string]interface{}{"success": false, "reason": "Failed preparing the file upload"})
+		writeJSONReason(resp, 500, "Failed preparing the file upload")
 		return
 	}
 	part.Write([]byte(input.Content))
@@ -2377,11 +2378,9 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 
 	code, uploadResp := forwardInternalRequest(request, "POST", fmt.Sprintf("/api/v1/files/%s/upload", created.Id), writer.FormDataContentType(), upload.Bytes())
 	if code >= 300 {
-		resp.Header().Set("Content-Type", "application/json")
-		resp.WriteHeader(code)
-		resp.Write(uploadResp)
+		writeJSONBody(resp, code, uploadResp)
 		return
 	}
 
-	writeSecurityRecords(resp, 200, map[string]interface{}{"success": true, "file_id": created.Id, "filename": input.Filename, "size": len(input.Content)})
+	writeJSON(resp, 200, map[string]interface{}{"success": true, "file_id": created.Id, "filename": input.Filename, "size": len(input.Content)})
 }
