@@ -635,6 +635,21 @@ type ExecutionInfo struct {
 	MonthlyAIUsageAlertSent bool                  `json:"monthly_ai_usage_alert_sent" datastore:"monthly_ai_usage_alert_sent"`
 }
 
+// Tracks how much of each metric has already been pushed to IncrementCache for
+// a given execution, so HandleExecutionCacheIncrement can be called any number
+// of times (it is, from multiple call sites, with possibly-incomplete Results
+// snapshots due to in-flight/concurrent action completions) without ever
+// double-counting or permanently dropping the delta from a later, more-complete call.
+type execStatCountWatermark struct {
+	AppRuns          int
+	AppFailure       int
+	Subflows         int
+	WorkflowFinished bool
+	WorkflowFailed   bool
+	LabelSuccess     map[string]int
+	LabelFails       map[string]int
+}
+
 type MultiRegionStatsEntry struct {
 	OrgId           string            `json:"org_id"`
 	DailyStatistics []DailyStatistics `json:"daily_statistics"`

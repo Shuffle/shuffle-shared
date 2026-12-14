@@ -16794,8 +16794,6 @@ func AbortExecution(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	// This is the same as aborted
-	IncrementCache(ctx, workflowExecution.ExecutionOrg, "workflow_executions_failed")
 	err = SetWorkflowExecution(ctx, *workflowExecution, true)
 	if err != nil {
 		log.Printf("[WARNING] Error saving workflow execution for updates when aborting (2) %s: %s", topic, err)
@@ -21201,8 +21199,7 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 	}
 
 	if actionResult.Status == "ABORTED" || actionResult.Status == "FAILURE" {
-		IncrementCache(ctx, workflowExecution.ExecutionOrg, "app_executions_failed")
-
+		// Failure stats are counted once, in HandleExecutionCacheIncrement
 		if workflowExecution.Workflow.Configuration.SkipNotifications == false {
 			// Add an else for HTTP request errors with success "false"
 			// These could be "silent" issues
@@ -21234,8 +21231,6 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 			if len(workflowExecution.Workflow.DefaultReturnValue) > 0 {
 				workflowExecution.Result = workflowExecution.Workflow.DefaultReturnValue
 			}
-
-			IncrementCache(ctx, workflowExecution.ExecutionOrg, "workflow_executions_failed")
 		} else {
 
 			log.Printf("[WARNING][%s] Actionresult is %s for node %s. Continuing anyway because of workflow configuration.", workflowExecution.ExecutionId, actionResult.Status, actionResult.Action.ID)
@@ -36985,14 +36980,23 @@ func HandleExecutionCacheIncrement(ctx context.Context, execution WorkflowExecut
 		return
 	}
 
-	cacheIncrementKey := fmt.Sprintf("%s_cacheset", execution.ExecutionId)
-	_, err := GetCache(ctx, cacheIncrementKey)
-	if err == nil {
-		//log.Printf("[DEBUG] Cache already incremented for execution %s", execution.ExecutionId)
-		return
+	// Load what was already counted for this execution (zero value if never counted before).
+	cacheIncrementKey := fmt.Sprintf("%s_statwatermark", execution.ExecutionId)
+	watermark := execStatCountWatermark{
+		LabelSuccess: map[string]int{},
+		LabelFails:   map[string]int{},
 	}
-
-	SetCache(ctx, cacheIncrementKey, []byte{1}, 60)
+	if cached, err := GetCache(ctx, cacheIncrementKey); err == nil {
+		if parsedItem, ok := cached.([]uint8); ok {
+			_ = json.Unmarshal([]byte(parsedItem), &watermark)
+		}
+		if watermark.LabelSuccess == nil {
+			watermark.LabelSuccess = map[string]int{}
+		}
+		if watermark.LabelFails == nil {
+			watermark.LabelFails = map[string]int{}
+		}
+	}
 
 	env := ""
 	appruns := 0
@@ -37068,37 +37072,79 @@ func HandleExecutionCacheIncrement(ctx context.Context, execution WorkflowExecut
 		}
 	}
 
-	if appruns > 0 {
+	// Only push the amount that's NEW since the last time this execution was counted.
+	// appruns/appfailure/subflows/actionLabel* above are always the FULL total found in
+	// this call's Results snapshot, which can legitimately be smaller or larger than a
+	// previous call's snapshot (concurrent action completions land at different times) -
+	// taking a delta against the watermark makes repeated calls idempotent: nothing is
+	// lost if an earlier call saw fewer results, and nothing is double-counted if a later
+	// call sees the same results again.
+	apprunsDelta := appruns - watermark.AppRuns
+	if apprunsDelta > 0 {
 		apprunName := fmt.Sprintf("app_executions_%s", env)
 		if len(env) == 0 {
 			apprunName = fmt.Sprintf("app_executions")
 		}
 
-		IncrementCache(ctx, execution.ExecutionOrg, apprunName, appruns)
+		IncrementCache(ctx, execution.ExecutionOrg, apprunName, apprunsDelta)
+	}
+	if appruns > watermark.AppRuns {
+		watermark.AppRuns = appruns
 	}
 
-	if appfailure > 0 {
-		IncrementCache(ctx, execution.ExecutionOrg, "app_executions_failed", appfailure)
+	appfailureDelta := appfailure - watermark.AppFailure
+	if appfailureDelta > 0 {
+		IncrementCache(ctx, execution.ExecutionOrg, "app_executions_failed", appfailureDelta)
+	}
+	if appfailure > watermark.AppFailure {
+		watermark.AppFailure = appfailure
 	}
 
-	if subflows > 0 {
-		IncrementCache(ctx, execution.ExecutionOrg, "subflow_executions", subflows)
+	subflowsDelta := subflows - watermark.Subflows
+	if subflowsDelta > 0 {
+		IncrementCache(ctx, execution.ExecutionOrg, "subflow_executions", subflowsDelta)
+	}
+	if subflows > watermark.Subflows {
+		watermark.Subflows = subflows
 	}
 
-	if execution.Status == "ABORTED" {
-		IncrementCache(ctx, execution.ExecutionOrg, "workflow_executions_failed")
-	} else if execution.Status == "FINISHED" {
+	if execution.Status == "FINISHED" {
+		if !watermark.WorkflowFinished {
 		IncrementCache(ctx, execution.ExecutionOrg, "workflow_executions_finished")
+			watermark.WorkflowFinished = true
+		}
 	} else {
-		IncrementCache(ctx, execution.ExecutionOrg, "workflow_executions_executing")
+		// ABORTED or FAILURE, as other statuses return early above
+		if !watermark.WorkflowFailed {
+			IncrementCache(ctx, execution.ExecutionOrg, "workflow_executions_failed")
+			watermark.WorkflowFailed = true
+		}
 	}
 
 	for key, value := range actionLabelSuccess {
-		IncrementCache(ctx, execution.ExecutionOrg, fmt.Sprintf("singul_success_%s", key), value)
+		delta := value - watermark.LabelSuccess[key]
+		if delta > 0 {
+			IncrementCache(ctx, execution.ExecutionOrg, fmt.Sprintf("singul_success_%s", key), delta)
+		}
+		if value > watermark.LabelSuccess[key] {
+			watermark.LabelSuccess[key] = value
+		}
 	}
 
 	for key, value := range actionLabelFails {
-		IncrementCache(ctx, execution.ExecutionOrg, fmt.Sprintf("singul_fail_%s", key), value)
+		delta := value - watermark.LabelFails[key]
+		if delta > 0 {
+			IncrementCache(ctx, execution.ExecutionOrg, fmt.Sprintf("singul_fail_%s", key), delta)
+		}
+		if value > watermark.LabelFails[key] {
+			watermark.LabelFails[key] = value
+		}
+	}
+
+	if data, err := json.Marshal(watermark); err != nil {
+		log.Printf("[WARNING] Failed marshalling stat watermark for execution %s: %s", execution.ExecutionId, err)
+	} else if err := SetCache(ctx, cacheIncrementKey, data, 3600); err != nil {
+		log.Printf("[WARNING] Failed setting stat watermark cache for execution %s: %s", execution.ExecutionId, err)
 	}
 }
 
