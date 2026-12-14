@@ -12616,10 +12616,13 @@ func DuplicateWorkflow(resp http.ResponseWriter, request *http.Request) {
 	_ = isOwner
 	DeleteCache(ctx, fmt.Sprintf("%s_workflows", user.ActiveOrg.Id))
 
-	marshalled, _ := json.Marshal(map[string]interface{}{"success": true, "id": workflow.ID, "name": workflow.Name})
-	resp.WriteHeader(200)
-	resp.Write(marshalled)
-	return
+	writeJSON(resp, 200, duplicateWorkflowResponse{Success: true, Id: workflow.ID, Name: workflow.Name})
+}
+
+type duplicateWorkflowResponse struct {
+	Success bool   `json:"success"`
+	Id      string `json:"id"`
+	Name    string `json:"name"`
 }
 
 // A copy must not share the original's triggers: webhooks and schedules are registered by trigger ID,
@@ -40279,6 +40282,22 @@ func getCatalogCandidateApps(ctx context.Context, user User, query, appFilter st
 	return apps, getCatalogOrgApps(ctx, user, apps)
 }
 
+// The apps overview: a search with no query and no app
+type appSearchOverviewResponse struct {
+	Success bool            `json:"success"`
+	Apps    []CatalogHitApp `json:"apps"`
+	Next    string          `json:"next"`
+}
+
+type appSearchResponse struct {
+	Success      bool               `json:"success"`
+	Query        string             `json:"query"`
+	Results      []CatalogSearchHit `json:"results"`
+	Apps         []CatalogHitApp    `json:"apps"`
+	AppsSearched int                `json:"apps_searched"`
+	Next         string             `json:"next"`
+}
+
 // GET /api/v1/apps/actions/search?query=&app=&limit=&include_internal=&debug= (no query and no app: the apps overview)
 func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
 	cors := HandleCors(resp, request)
@@ -40315,10 +40334,10 @@ func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
 			rows = append(rows, catalogAppRow(app, ready[app.ID], orgApps[app.ID]))
 		}
 
-		writeJSON(resp, 200, map[string]interface{}{
-			"success": true,
-			"apps":    rows,
-			"next":    "These are the apps you can use, the org's own (org_app) first. Search with a query for what you want to do, or with app to list that app's actions. Apps with a skill have a playbook: read it with get_skill_resource (name, no path) before using them.",
+		writeJSON(resp, 200, appSearchOverviewResponse{
+			Success: true,
+			Apps:    rows,
+			Next:    "These are the apps you can use, the org's own (org_app) first. Search with a query for what you want to do, or with app to list that app's actions. Apps with a skill have a playbook: read it with get_skill_resource (name, no path) before using them.",
 		})
 		return
 	}
@@ -40335,22 +40354,31 @@ func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	responseBody := map[string]interface{}{
-		"success":       true,
-		"query":         query,
-		"results":       hits,
-		"apps":          catalogHitApps(hits, apps, orgApps),
-		"apps_searched": len(apps),
-		"next":          "Pick by the app and action descriptions, then call get_action with the app and action you will use, before calling it or adding it as a node. If its app has a skill, read that skill first with get_skill_resource (name, no path).",
+	responseBody := appSearchResponse{
+		Success:      true,
+		Query:        query,
+		Results:      hits,
+		Apps:         catalogHitApps(hits, apps, orgApps),
+		AppsSearched: len(apps),
+		Next:         "Pick by the app and action descriptions, then call get_action with the app and action you will use, before calling it or adding it as a node. If its app has a skill, read that skill first with get_skill_resource (name, no path).",
 	}
 	if len(hits) == 0 {
-		responseBody["next"] = "Nothing matched. Rephrase the query with the app's own words (e.g. 'list messages' instead of 'fetch emails'), or pass app to search one app."
+		responseBody.Next = "Nothing matched. Rephrase the query with the app's own words (e.g. 'list messages' instead of 'fetch emails'), or pass app to search one app."
 	}
 
 	writeJSON(resp, 200, responseBody)
 }
 
-// GET /api/v1/apps/{app}/actions/{action}: one action's full entry. app is an ID or a name.
+type agentSkillResourceResponse struct {
+	Success bool   `json:"success"`
+	Skill   string `json:"skill"`
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	// Only when the skill itself (SKILL.md) is read. A pointer so a skill without files still sends "references": null
+	References *[]string `json:"references,omitempty"`
+	Next       string    `json:"next"`
+}
+
 // GET /api/v1/agent/skills/{name}/resources[?path=references/<file>.md]: the skill itself, or one file it ships
 // Serves one file an agent skill ships, so the agent loads detail only when it needs it
 func HandleGetAgentSkillResource(resp http.ResponseWriter, request *http.Request) {
@@ -40378,21 +40406,34 @@ func HandleGetAgentSkillResource(resp http.ResponseWriter, request *http.Request
 		return
 	}
 
-	output := map[string]interface{}{
-		"success": true,
-		"skill":   name,
-		"path":    resourcePath,
-		"content": content,
-		"next":    "Follow this together with your instructions. Don't load the same file again in this session.",
+	output := agentSkillResourceResponse{
+		Success: true,
+		Skill:   name,
+		Path:    resourcePath,
+		Content: content,
+		Next:    "Follow this together with your instructions. Don't load the same file again in this session.",
 	}
 	if len(strings.TrimSpace(resourcePath)) == 0 || strings.EqualFold(strings.TrimSpace(resourcePath), "SKILL.md") {
 		skill := loadAgentSkills()[strings.ToLower(strings.TrimSpace(name))]
-		output["path"] = "SKILL.md"
-		output["references"] = skill.Resources
-		output["next"] = "Follow these instructions while you work. Load a file from references with this action (path) only when the instructions say to. Don't load the same file again in this session."
+		output.Path = "SKILL.md"
+		output.References = &skill.Resources
+		output.Next = "Follow these instructions while you work. Load a file from references with this action (path) only when the instructions say to. Don't load the same file again in this session."
 	}
 
 	writeJSON(resp, 200, output)
+}
+
+type agentSkillSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Apps        []string `json:"apps"`
+	References  []string `json:"references"`
+}
+
+type agentSkillListResponse struct {
+	Success bool                `json:"success"`
+	Skills  []agentSkillSummary `json:"skills"`
+	Next    string              `json:"next"`
 }
 
 // GET /api/v1/agent/skills: every skill (playbook) with what it's for and the apps it covers
@@ -40406,19 +40447,40 @@ func HandleListAgentSkills(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	skills := []map[string]interface{}{}
+	skills := []agentSkillSummary{}
 	for _, skill := range loadAgentSkills() {
-		skills = append(skills, map[string]interface{}{"name": skill.Name, "description": skill.Description, "apps": skill.Apps, "references": skill.Resources})
+		skills = append(skills, agentSkillSummary{
+			Name:        skill.Name,
+			Description: skill.Description,
+			Apps:        skill.Apps,
+			References:  skill.Resources,
+		})
 	}
-	sort.Slice(skills, func(i, j int) bool { return skills[i]["name"].(string) < skills[j]["name"].(string) })
+	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
 
-	writeJSON(resp, 200, map[string]interface{}{
-		"success": true,
-		"skills":  skills,
-		"next":    "Read a skill with get_skill_resource (name, no path) before working in its area or with its apps.",
+	writeJSON(resp, 200, agentSkillListResponse{
+		Success: true,
+		Skills:  skills,
+		Next:    "Read a skill with get_skill_resource (name, no path) before working in its area or with its apps.",
 	})
 }
 
+type appActionNotFoundResponse struct {
+	Success bool     `json:"success"`
+	Reason  string   `json:"reason"`
+	Closest []string `json:"closest"`
+}
+
+type appActionResponse struct {
+	Success      bool               `json:"success"`
+	Entry        CatalogActionEntry `json:"entry"`
+	Ready        bool               `json:"ready"`
+	ConnectURL   string             `json:"connect_url,omitempty"`
+	HeadersValue string             `json:"headers_value,omitempty"`
+	HeadersNote  string             `json:"headers_note,omitempty"`
+}
+
+// GET /api/v1/apps/{app}/actions/{action}: one action's full entry. app is an ID or a name.
 func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 	cors := HandleCors(resp, request)
 	if cors {
@@ -40455,10 +40517,10 @@ func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 		for _, candidate := range rankCatalogEntries(entries, actionName, nil, nil, 5) {
 			names = append(names, candidate.Action)
 		}
-		writeJSON(resp, 404, map[string]interface{}{
-			"success": false,
-			"reason":  fmt.Sprintf("Action '%s' not found in %s", catalogTruncate(actionName, 80), app.Name),
-			"closest": names,
+		writeJSON(resp, 404, appActionNotFoundResponse{
+			Success: false,
+			Reason:  fmt.Sprintf("Action '%s' not found in %s", catalogTruncate(actionName, 80), app.Name),
+			Closest: names,
 		})
 		return
 	}
@@ -40468,17 +40530,17 @@ func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 	if request.URL.Query().Get("debug") != "true" {
 		shownEntry.SearchText = ""
 	}
-	output := map[string]interface{}{
-		"success": true,
-		"entry":   shownEntry,
-		"ready":   ready,
+	output := appActionResponse{
+		Success: true,
+		Entry:   shownEntry,
+		Ready:   ready,
 	}
 	if !ready {
-		output["connect_url"] = fmt.Sprintf("/apps/%s", app.ID)
+		output.ConnectURL = fmt.Sprintf("/apps/%s", app.ID)
 	}
 	if headersValue := catalogHeadersValue(entry); len(headersValue) > 0 {
-		output["headers_value"] = headersValue
-		output["headers_note"] = "When you add this action as a workflow node, set its 'headers' parameter to headers_value. Agent calls send these headers automatically; pass a header by name to override it."
+		output.HeadersValue = headersValue
+		output.HeadersNote = "When you add this action as a workflow node, set its 'headers' parameter to headers_value. Agent calls send these headers automatically; pass a header by name to override it."
 	}
 
 	writeJSON(resp, 200, output)
@@ -40487,6 +40549,35 @@ func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 // ---- Platform lookups (Shuffle Apps): who the user is, their orgs, workflows and app credentials ----
 // Small, secret-free views for agents and MCP clients. The full routes (/me, /workflows,
 // /apps/authentication) return API keys, sessions, credential objects or whole workflows.
+
+type minimalOrg struct {
+	Id          string `json:"id"`
+	Active      bool   `json:"active"`
+	Name        string `json:"name,omitempty"`
+	ParentOrgId string `json:"parent_org_id,omitempty"`
+	RegionUrl   string `json:"region_url,omitempty"`
+}
+
+type minimalUser struct {
+	Id       string `json:"id"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+}
+
+type minimalActiveOrg struct {
+	Id        string `json:"id"`
+	Name      string `json:"name"`
+	RegionUrl string `json:"region_url"`
+}
+
+type minimalUserResponse struct {
+	Success   bool             `json:"success"`
+	User      minimalUser      `json:"user"`
+	ActiveOrg minimalActiveOrg `json:"active_org"`
+	Orgs      []minimalOrg     `json:"orgs"`
+	OrgsTotal int              `json:"orgs_total,omitempty"` // only when orgs was capped
+	Next      string           `json:"next"`
+}
 
 // GET /api/v1/me/minimal
 func HandleGetCurrentUser(resp http.ResponseWriter, request *http.Request) {
@@ -40503,45 +40594,62 @@ func HandleGetCurrentUser(resp http.ResponseWriter, request *http.Request) {
 	// One (cached) GetOrg per org, capped at maxOrgs. Add paging if users with more orgs need all of them.
 	const maxOrgs = 100
 	ctx := GetContext(request)
-	orgs := []map[string]interface{}{}
+	orgs := []minimalOrg{}
 	for _, orgId := range user.Orgs {
 		if len(orgs) >= maxOrgs {
 			break
 		}
 
-		entry := map[string]interface{}{"id": orgId, "active": orgId == user.ActiveOrg.Id}
+		entry := minimalOrg{Id: orgId, Active: orgId == user.ActiveOrg.Id}
 		if org, err := GetOrg(ctx, orgId); err == nil && org != nil {
-			entry["name"] = org.Name
-			if len(org.CreatorOrg) > 0 {
-				entry["parent_org_id"] = org.CreatorOrg
-			}
-			if len(org.RegionUrl) > 0 {
-				entry["region_url"] = org.RegionUrl
-			}
+			entry.Name = org.Name
+			entry.ParentOrgId = org.CreatorOrg
+			entry.RegionUrl = org.RegionUrl
 		}
 		orgs = append(orgs, entry)
 	}
 
-	output := map[string]interface{}{
-		"success": true,
-		"user": map[string]interface{}{
-			"id":       user.Id,
-			"username": user.Username,
-			"role":     user.Role,
+	output := minimalUserResponse{
+		Success: true,
+		User: minimalUser{
+			Id:       user.Id,
+			Username: user.Username,
+			Role:     user.Role,
 		},
-		"active_org": map[string]interface{}{
-			"id":         user.ActiveOrg.Id,
-			"name":       user.ActiveOrg.Name,
-			"region_url": user.ActiveOrg.RegionUrl,
+		ActiveOrg: minimalActiveOrg{
+			Id:        user.ActiveOrg.Id,
+			Name:      user.ActiveOrg.Name,
+			RegionUrl: user.ActiveOrg.RegionUrl,
 		},
-		"orgs": orgs,
-		"next": "Every tool acts in active_org. List its workflows with get_workflows and its app credentials with get_app_authentications.",
+		Orgs: orgs,
+		Next: "Every tool acts in active_org. List its workflows with get_workflows and its app credentials with get_app_authentications.",
 	}
 	if len(user.Orgs) > maxOrgs {
-		output["orgs_total"] = len(user.Orgs)
+		output.OrgsTotal = len(user.Orgs)
 	}
 
 	writeJSON(resp, 200, output)
+}
+
+type minimalWorkflowRow struct {
+	Id          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	Triggers    []string `json:"triggers"`
+	Apps        []string `json:"apps"`
+	Nodes       int      `json:"nodes"`
+	Valid       bool     `json:"valid"`
+	Edited      int64    `json:"edited"`
+	LastRuntime int64    `json:"last_runtime"`
+}
+
+type minimalWorkflowsResponse struct {
+	Success   bool                 `json:"success"`
+	Total     int                  `json:"total"`
+	Offset    int                  `json:"offset"`
+	Workflows []minimalWorkflowRow `json:"workflows"`
+	Next      string               `json:"next"`
 }
 
 // GET /api/v1/workflows/minimal?query=&limit=&offset=
@@ -40594,7 +40702,7 @@ func HandleGetWorkflowsMinimal(resp http.ResponseWriter, request *http.Request) 
 
 	sort.SliceStable(matched, func(i, j int) bool { return matched[i].Edited > matched[j].Edited })
 
-	page := []map[string]interface{}{}
+	page := []minimalWorkflowRow{}
 	for index := offset; index < len(matched) && len(page) < limit; index++ {
 		workflow := matched[index]
 
@@ -40612,32 +40720,49 @@ func HandleGetWorkflowsMinimal(resp http.ResponseWriter, request *http.Request) 
 			}
 		}
 
-		page = append(page, map[string]interface{}{
-			"id":           workflow.ID,
-			"name":         workflow.Name,
-			"description":  catalogTruncate(workflow.Description, 200),
-			"tags":         workflow.Tags,
-			"triggers":     triggers,
-			"apps":         apps,
-			"nodes":        len(workflow.Actions),
-			"valid":        workflow.IsValid,
-			"edited":       workflow.Edited,
-			"last_runtime": workflow.LastRuntime,
+		page = append(page, minimalWorkflowRow{
+			Id:          workflow.ID,
+			Name:        workflow.Name,
+			Description: catalogTruncate(workflow.Description, 200),
+			Tags:        workflow.Tags,
+			Triggers:    triggers,
+			Apps:        apps,
+			Nodes:       len(workflow.Actions),
+			Valid:       workflow.IsValid,
+			Edited:      workflow.Edited,
+			LastRuntime: workflow.LastRuntime,
 		})
 	}
 
-	output := map[string]interface{}{
-		"success":   true,
-		"total":     len(matched),
-		"offset":    offset,
-		"workflows": page,
-		"next":      "Read one workflow's nodes with get_minimal_workflow (workflow_id). Narrow the list with query.",
+	output := minimalWorkflowsResponse{
+		Success:   true,
+		Total:     len(matched),
+		Offset:    offset,
+		Workflows: page,
+		Next:      "Read one workflow's nodes with get_minimal_workflow (workflow_id). Narrow the list with query.",
 	}
 	if offset+len(page) < len(matched) {
-		output["next"] = fmt.Sprintf("%d more: call again with offset %d, or narrow with query. Read one workflow's nodes with get_minimal_workflow (workflow_id).", len(matched)-offset-len(page), offset+len(page))
+		output.Next = fmt.Sprintf("%d more: call again with offset %d, or narrow with query. Read one workflow's nodes with get_minimal_workflow (workflow_id).", len(matched)-offset-len(page), offset+len(page))
 	}
 
 	writeJSON(resp, 200, output)
+}
+
+type minimalAppAuth struct {
+	Id            string `json:"id"`
+	Label         string `json:"label"`
+	AppName       string `json:"app_name"`
+	AppId         string `json:"app_id"`
+	Active        bool   `json:"active"`
+	Status        string `json:"status"` // valid, invalid or untested
+	WorkflowCount int64  `json:"workflow_count"`
+	Edited        int64  `json:"edited"`
+}
+
+type minimalAppAuthsResponse struct {
+	Success         bool             `json:"success"`
+	Authentications []minimalAppAuth `json:"authentications"`
+	Next            string           `json:"next"`
 }
 
 // GET /api/v1/apps/authentication/minimal?app=
@@ -40661,7 +40786,7 @@ func HandleGetAppAuthenticationsMinimal(resp http.ResponseWriter, request *http.
 	}
 
 	appFilter := normalizeToolName(request.URL.Query().Get("app"))
-	auths := []map[string]interface{}{}
+	auths := []minimalAppAuth{}
 	for _, auth := range allAuths {
 		if len(appFilter) > 0 && normalizeToolName(auth.App.Name) != appFilter && normalizeToolName(auth.App.ID) != appFilter {
 			continue
@@ -40675,22 +40800,22 @@ func HandleGetAppAuthenticationsMinimal(resp http.ResponseWriter, request *http.
 			}
 		}
 
-		auths = append(auths, map[string]interface{}{
-			"id":             auth.Id,
-			"label":          auth.Label,
-			"app_name":       auth.App.Name,
-			"app_id":         auth.App.ID,
-			"active":         auth.Active,
-			"status":         status,
-			"workflow_count": auth.WorkflowCount,
-			"edited":         auth.Edited,
+		auths = append(auths, minimalAppAuth{
+			Id:            auth.Id,
+			Label:         auth.Label,
+			AppName:       auth.App.Name,
+			AppId:         auth.App.ID,
+			Active:        auth.Active,
+			Status:        status,
+			WorkflowCount: auth.WorkflowCount,
+			Edited:        auth.Edited,
 		})
 	}
 
-	writeJSON(resp, 200, map[string]interface{}{
-		"success":          true,
-		"authentications": auths,
-		"next":             "Credential values are never shown. An app with an active credential is ready to use; for one without, send the user to /apps/<app_id> to connect it.",
+	writeJSON(resp, 200, minimalAppAuthsResponse{
+		Success:         true,
+		Authentications: auths,
+		Next:            "Credential values are never shown. An app with an active credential is ready to use; for one without, send the user to /apps/<app_id> to connect it.",
 	})
 }
 
@@ -41592,17 +41717,52 @@ func unifiedMCPArg(args map[string]interface{}, key string) string {
 	}
 }
 
+// The result of a unified MCP read or write on a third-party app, or why it didn't run
+type unifiedMCPResult struct {
+	Success      bool            `json:"success"`
+	Reason       string          `json:"reason,omitempty"`
+	NeedsConfirm bool            `json:"needs_confirm,omitempty"` // a question for the user, not an error
+	App          string          `json:"app,omitempty"`
+	Action       string          `json:"action,omitempty"`
+	Safety       string          `json:"safety,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Truncated    string          `json:"truncated,omitempty"`
+}
+
+// An MCP text content item, in tool results and prompt messages
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpPrompt struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type mcpPromptMessage struct {
+	Role    string         `json:"role"`
+	Content mcpTextContent `json:"content"`
+}
+
+// A tool call result counts as an error when it failed and isn't asking the user to confirm.
+// Internal calls come back wrapped as {success, status, url, body}.
+func isUnifiedMCPError(result interface{}) bool {
+	switch typed := result.(type) {
+	case unifiedMCPResult:
+		return !typed.Success && !typed.NeedsConfirm
+	case map[string]interface{}:
+		success, ok := typed["success"].(bool)
+		return ok && !success && typed["needs_confirm"] != true
+	}
+	return false
+}
+
 // Runs one action as the caller. read refuses anything that isn't a read; write asks for confirm before
 // deletes and before any call into a third-party app.
 func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, args map[string]interface{}) interface{} {
-	fail := func(reason string, extra ...interface{}) map[string]interface{} {
-		output := map[string]interface{}{"success": false, "reason": reason}
-		for i := 0; i+1 < len(extra); i += 2 {
-			if key, ok := extra[i].(string); ok {
-				output[key] = extra[i+1]
-			}
-		}
-		return output
+	fail := func(reason string) unifiedMCPResult {
+		return unifiedMCPResult{Success: false, Reason: reason}
 	}
 
 	appRef, actionName := unifiedMCPArg(args, "app"), unifiedMCPArg(args, "action")
@@ -41633,7 +41793,14 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 	needsConfirm := entry.Safety == "destructive" || (!internal && entry.Safety != "read")
 	if tool == "write" && needsConfirm && args["confirm"] != true {
 		reason := fmt.Sprintf("Not run yet: this changes data in %s. Tell the user exactly what it will do, and call write again with confirm: true once they agree.", app.Name)
-		return fail(reason, "needs_confirm", true, "app", app.Name, "action", entry.Action, "safety", entry.Safety)
+		return unifiedMCPResult{
+			Success:      false,
+			Reason:       reason,
+			NeedsConfirm: true,
+			App:          app.Name,
+			Action:       entry.Action,
+			Safety:       entry.Safety,
+		}
 	}
 
 	fields := []Valuereplace{}
@@ -41682,22 +41849,31 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 	}
 
 	raw, err := parseDirectAppResult(recorder.Body.Bytes(), user.ActiveOrg.Id, app.ID, entry.Action)
-	output := map[string]interface{}{"success": err == nil, "app": app.Name, "action": entry.Action}
+	output := unifiedMCPResult{Success: err == nil, App: app.Name, Action: entry.Action}
 
 	// MCP has no agent run to store large results in, so they're cut at 60000 bytes.
 	if len(raw) > 60000 {
-		output["result"] = truncateUTF8(string(raw), 60000)
-		output["truncated"] = fmt.Sprintf("The result was %d characters; only the first 60000 are shown. Narrow the request (filters, limits) to see the rest.", len(raw))
+		output.Result = jsonString(truncateUTF8(string(raw), 60000))
+		output.Truncated = fmt.Sprintf("The result was %d characters; only the first 60000 are shown. Narrow the request (filters, limits) to see the rest.", len(raw))
 		return output
 	}
 
-	var parsed interface{}
-	if json.Unmarshal(raw, &parsed) == nil {
-		output["result"] = parsed
+	// JSON results go in as JSON, anything else as a string
+	if json.Valid(raw) {
+		output.Result = json.RawMessage(raw)
 	} else {
-		output["result"] = string(raw)
+		output.Result = jsonString(string(raw))
 	}
 	return output
+}
+
+// value as a JSON string
+func jsonString(value string) json.RawMessage {
+	marshalled, err := json.Marshal(value)
+	if err != nil {
+		return json.RawMessage(`""`)
+	}
+	return marshalled
 }
 
 // An in-process call's JSON result, or a failure saying it couldn't be read
@@ -41705,7 +41881,7 @@ func decodeBuilderResult(raw []byte) interface{} {
 	var result interface{}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		log.Printf("[WARNING] Unified MCP: unreadable in-process result: %s", err)
-		return map[string]interface{}{"success": false, "reason": "The call returned a response that isn't JSON: " + catalogTruncate(string(raw), 300)}
+		return unifiedMCPResult{Success: false, Reason: "The call returned a response that isn't JSON: " + catalogTruncate(string(raw), 300)}
 	}
 	return result
 }
@@ -41785,23 +41961,23 @@ func HandleUnifiedMCP(ctx context.Context, request MCPRequest, user User, token 
 		response.Result = map[string]interface{}{"tools": unifiedMCPTools()}
 
 	case "prompts/list":
-		prompts := []map[string]interface{}{}
+		prompts := []mcpPrompt{}
 		for _, skill := range loadAgentSkills() {
-			prompts = append(prompts, map[string]interface{}{"name": skill.Name, "description": skill.Description})
+			prompts = append(prompts, mcpPrompt{Name: skill.Name, Description: skill.Description})
 		}
-		sort.Slice(prompts, func(i, j int) bool { return prompts[i]["name"].(string) < prompts[j]["name"].(string) })
+		sort.Slice(prompts, func(i, j int) bool { return prompts[i].Name < prompts[j].Name })
 		response.Result = map[string]interface{}{"prompts": prompts}
 
 	case "prompts/get":
 		skill, ok := loadAgentSkills()[strings.TrimSpace(request.Params.Name)]
 		if !ok {
-			response.Result = map[string]interface{}{"description": "No such prompt", "messages": []interface{}{}}
+			response.Result = map[string]interface{}{"description": "No such prompt", "messages": []mcpPromptMessage{}}
 			break
 		}
 		text := "Work as described below, using the Shuffle tools. Where it shows an agent decision (tool, action, fields), call read or write with that app, action and the fields as arguments.\n\n" + skill.Body
 		response.Result = map[string]interface{}{
 			"description": skill.Description,
-			"messages":    []interface{}{map[string]interface{}{"role": "user", "content": map[string]interface{}{"type": "text", "text": text}}},
+			"messages":    []mcpPromptMessage{{Role: "user", Content: mcpTextContent{Type: "text", Text: text}}},
 		}
 
 	case "tools/call":
@@ -41827,20 +42003,16 @@ func HandleUnifiedMCP(ctx context.Context, request MCPRequest, user User, token 
 		case "read", "write":
 			result = runUnifiedMCPAction(ctx, user, token, request.Params.Name, args)
 		default:
-			result = map[string]interface{}{"success": false, "reason": fmt.Sprintf("Unknown tool '%s'. Use search, get_action, read or write.", request.Params.Name)}
+			result = unifiedMCPResult{Success: false, Reason: fmt.Sprintf("Unknown tool '%s'. Use search, get_action, read or write.", request.Params.Name)}
 		}
 
-		// Internal calls come back wrapped as {success, status, url, body}. needs_confirm is a question, not an error.
-		isError := false
-		if wrapped, ok := result.(map[string]interface{}); ok {
-			if success, ok := wrapped["success"].(bool); ok && !success && wrapped["needs_confirm"] != true {
-				isError = true
-			}
+		marshalled, err := json.Marshal(result)
+		if err != nil {
+			marshalled = []byte(failureJSON("Failed encoding the result: " + err.Error()))
 		}
-		marshalled, _ := json.Marshal(result)
 		response.Result = map[string]interface{}{
-			"content": []interface{}{map[string]interface{}{"type": "text", "text": string(marshalled)}},
-			"isError": isError,
+			"content": []mcpTextContent{{Type: "text", Text: string(marshalled)}},
+			"isError": isUnifiedMCPError(result),
 		}
 
 	default:

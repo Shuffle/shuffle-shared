@@ -2329,6 +2329,13 @@ func GetStorageClient(ctx context.Context, projectID string) (storage.Client, er
 }
 
 // ---- Text files in one call (agents and MCP) ----
+
+type textFileResponse struct {
+	Success  bool   `json:"success"`
+	FileId   string `json:"file_id"`
+	Filename string `json:"filename"`
+	Size     int    `json:"size"`
+}
 // POST /api/v1/files/text {"filename", "content", "namespace"}: creates the file and uploads its content
 // through the create and upload routes, so their permission checks and size limits apply as usual.
 func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
@@ -2382,5 +2389,10 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	writeJSON(resp, 200, map[string]interface{}{"success": true, "file_id": created.Id, "filename": input.Filename, "size": len(input.Content)})
+	writeJSON(resp, 200, textFileResponse{
+		Success:  true,
+		FileId:   created.Id,
+		Filename: input.Filename,
+		Size:     len(input.Content),
+	})
 }

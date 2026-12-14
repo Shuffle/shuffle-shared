@@ -5237,3 +5237,63 @@ func TestBuilderToolAndAppMatching(t *testing.T) {
 		t.Errorf("unexpected row: %+v", row)
 	}
 }
+
+// ---- Response structs keep the JSON the map versions sent ----
+
+func TestResponseStructsKeepJSONKeys(t *testing.T) {
+	check := func(name string, value interface{}, want string) {
+		t.Helper()
+		got, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("%s: %s", name, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s:\n got  %s\n want %s", name, got, want)
+		}
+	}
+
+	// Unified MCP read/write
+	check("mcp needs confirm", unifiedMCPResult{Reason: "r", NeedsConfirm: true, App: "Gmail", Action: "send", Safety: "write"},
+		`{"success":false,"reason":"r","needs_confirm":true,"app":"Gmail","action":"send","safety":"write"}`)
+	check("mcp json result", unifiedMCPResult{Success: true, App: "Gmail", Action: "list", Result: json.RawMessage(`{"a":1}`)},
+		`{"success":true,"app":"Gmail","action":"list","result":{"a":1}}`)
+	check("mcp text result", unifiedMCPResult{Success: true, App: "x", Action: "y", Result: jsonString(`plain "text"`)},
+		`{"success":true,"app":"x","action":"y","result":"plain \"text\""}`)
+	if !isUnifiedMCPError(unifiedMCPResult{Reason: "r"}) || isUnifiedMCPError(unifiedMCPResult{NeedsConfirm: true}) {
+		t.Errorf("isUnifiedMCPError: a failure must be an error, a confirm question must not")
+	}
+	if !isUnifiedMCPError(map[string]interface{}{"success": false}) || isUnifiedMCPError(map[string]interface{}{"success": true}) {
+		t.Errorf("isUnifiedMCPError: wrapped internal results")
+	}
+
+	// Security records: fields a record lacks are left out, labels are lowercase
+	incident := map[string]interface{}{"title": "Phish", "status_id": float64(3), "severity": "High"}
+	check("incident row", securityRecordRow("incidents", CacheKeyData{Key: "i1", Created: 1, Edited: 2}, incident),
+		`{"id":"i1","created":1,"edited":2,"title":"Phish","status":"resolved","severity":"high"}`)
+	check("vulnerability row", securityRecordRow("vulnerabilities", CacheKeyData{Key: "v1"}, map[string]interface{}{"cve_id": "CVE-1", "severity": "High"}),
+		`{"id":"v1","created":0,"edited":0,"severity":"High","cve_id":"CVE-1"}`)
+
+	// Skill file: references only for the skill itself, null when it ships none
+	check("skill file", agentSkillResourceResponse{Success: true, Skill: "s", Path: "references/a.md", Content: "c", Next: "n"},
+		`{"success":true,"skill":"s","path":"references/a.md","content":"c","next":"n"}`)
+	var noFiles []string
+	check("skill itself", agentSkillResourceResponse{Success: true, Skill: "s", Path: "SKILL.md", Content: "c", References: &noFiles, Next: "n"},
+		`{"success":true,"skill":"s","path":"SKILL.md","content":"c","references":null,"next":"n"}`)
+
+	check("get_action ready", appActionResponse{Success: true, Ready: true, Entry: CatalogActionEntry{Action: "a", Params: []CatalogActionParam{}}},
+		`{"success":true,"entry":{"app_id":"","app":"","action":"a","params":[],"safety":"","safety_source":"","approval_mode":""},"ready":true}`)
+	check("org without details", minimalOrg{Id: "o1", Active: true}, `{"id":"o1","active":true}`)
+
+	// Vertex Claude stream chunks, as the openai client reads them
+	check("text chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{{Delta: openAIStreamDelta{Content: "hi"}}}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}`)
+	check("finish chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{{FinishReason: "stop"}}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+	check("usage chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{}, Usage: &openAIStreamUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
+
+	_, body, err := openaiToAnthropicBody([]byte(`{"model":"anthropic/claude-x","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"}]}`))
+	if err != nil || string(body) != `{"anthropic_version":"vertex-2023-10-16","max_tokens":16000,"messages":[{"role":"user","content":"u"}],"stream":true,"system":"s"}` {
+		t.Errorf("anthropic body: %s (%v)", body, err)
+	}
+}

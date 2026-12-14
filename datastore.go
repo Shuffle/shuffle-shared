@@ -2690,29 +2690,96 @@ func securityRecordLabel(labels []string, id interface{}, fallback interface{}) 
 	return ""
 }
 
-func securityRecordRow(kind string, key CacheKeyData, record map[string]interface{}) map[string]interface{} {
+// One record in a list. Values come from free-form records, so they keep their JSON type;
+// fields the record doesn't have are left out.
+type securityRecordSummary struct {
+	Id       string      `json:"id,omitempty"`
+	Created  int64       `json:"created"`
+	Edited   int64       `json:"edited"`
+	Title    interface{} `json:"title,omitempty"`
+	Status   interface{} `json:"status,omitempty"`
+	Severity interface{} `json:"severity,omitempty"`
+
+	// Incidents
+	Assignee     interface{} `json:"assignee,omitempty"`
+	CreatedTime  interface{} `json:"created_time,omitempty"`
+	ModifiedTime interface{} `json:"modified_time,omitempty"`
+
+	// Vulnerabilities
+	Category    interface{} `json:"category,omitempty"`
+	AssetName   interface{} `json:"asset_name,omitempty"`
+	CveId       interface{} `json:"cve_id,omitempty"`
+	PackageName interface{} `json:"package_name,omitempty"`
+	LastSeen    interface{} `json:"last_seen,omitempty"`
+}
+
+// nil for an empty label, so it is left out like a missing field
+func securityRecordLabelValue(label string) interface{} {
+	if len(label) == 0 {
+		return nil
+	}
+	return label
+}
+
+func securityRecordRow(kind string, key CacheKeyData, record map[string]interface{}) securityRecordSummary {
 	field := func(paths ...string) interface{} { return securityRecordField(record, paths...) }
-	row := map[string]interface{}{"id": key.Key, "created": key.Created, "edited": key.Edited}
+	row := securityRecordSummary{Id: key.Key, Created: key.Created, Edited: key.Edited}
 
 	if kind == "incidents" {
-		row["title"] = field("title", "finding_info.title", "message")
-		row["status"] = securityRecordLabel(incidentStatuses, field("status_id"), field("status"))
-		row["severity"] = securityRecordLabel(incidentSeverities, field("severity_id"), field("severity"))
-		row["assignee"] = field("metadata.extensions.custom_attributes.assignee", "assignee")
-		row["created_time"] = field("created_time", "time")
-		row["modified_time"] = field("modified_time")
-	} else {
-		for _, name := range []string{"title", "severity", "status", "category", "asset_name", "cve_id", "package_name", "last_seen"} {
-			row[name] = field(name)
-		}
+		row.Title = field("title", "finding_info.title", "message")
+		row.Status = securityRecordLabelValue(securityRecordLabel(incidentStatuses, field("status_id"), field("status")))
+		row.Severity = securityRecordLabelValue(securityRecordLabel(incidentSeverities, field("severity_id"), field("severity")))
+		row.Assignee = field("metadata.extensions.custom_attributes.assignee", "assignee")
+		row.CreatedTime = field("created_time", "time")
+		row.ModifiedTime = field("modified_time")
+		return row
 	}
 
-	for name, value := range row {
-		if value == nil || value == "" {
-			delete(row, name)
-		}
-	}
+	row.Title = field("title")
+	row.Severity = field("severity")
+	row.Status = field("status")
+	row.Category = field("category")
+	row.AssetName = field("asset_name")
+	row.CveId = field("cve_id")
+	row.PackageName = field("package_name")
+	row.LastSeen = field("last_seen")
 	return row
+}
+
+type securityRecordsResponse struct {
+	Success    bool                    `json:"success"`
+	Kind       string                  `json:"kind"`
+	Count      int                     `json:"count"`
+	Records    []securityRecordSummary `json:"records"`
+	NextCursor string                  `json:"next_cursor,omitempty"`
+	Next       string                  `json:"next"`
+}
+
+type securityRecordResponse struct {
+	Success bool                   `json:"success"`
+	Kind    string                 `json:"kind"`
+	Id      string                 `json:"id"`
+	Record  map[string]interface{} `json:"record"` // free-form: the record as stored
+}
+
+type securityRecordUpdateResponse struct {
+	Success bool     `json:"success"`
+	Kind    string   `json:"kind"`
+	Id      string   `json:"id"`
+	Changed []string `json:"changed"`
+}
+
+// A comment as the security UI reads it from metadata.extensions.custom_attributes.comments
+type incidentComment struct {
+	Author    string `json:"author"`
+	Timestamp string `json:"timestamp"`
+	Text      string `json:"text"`
+}
+
+type incidentCommentResponse struct {
+	Success  bool   `json:"success"`
+	Id       string `json:"id"`
+	Comments int    `json:"comments"`
 }
 
 // GET /api/v1/security/{kind}?query=&status=&severity=&limit=&cursor=
@@ -2743,7 +2810,7 @@ func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) 
 	}
 
 	// Filters scan at most 500 records per call. Move them into the datastore query if categories grow past that.
-	rows := []map[string]interface{}{}
+	rows := []securityRecordSummary{}
 	cursor := params.Get("cursor")
 	for scanned := 0; scanned < 500; {
 		// Ask only for what still fits, so a page never holds matches past the limit that the cursor would skip
@@ -2775,7 +2842,9 @@ func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) 
 				record = map[string]interface{}{}
 			}
 			row := securityRecordRow(kind, key, record)
-			if (len(status) > 0 && row["status"] != status) || (len(severity) > 0 && row["severity"] != severity) {
+			wrongStatus := len(status) > 0 && row.Status != status
+			wrongSeverity := len(severity) > 0 && row.Severity != severity
+			if wrongStatus || wrongSeverity {
 				continue
 			}
 			rows = append(rows, row)
@@ -2788,17 +2857,14 @@ func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) 
 		}
 	}
 
-	sort.SliceStable(rows, func(i, j int) bool {
-		edited := func(row map[string]interface{}) int64 { value, _ := row["edited"].(int64); return value }
-		return edited(rows[i]) > edited(rows[j])
-	})
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Edited > rows[j].Edited })
 
-	output := map[string]interface{}{"success": true, "kind": kind, "count": len(rows), "records": rows}
+	output := securityRecordsResponse{Success: true, Kind: kind, Count: len(rows), Records: rows}
 	if len(cursor) > 0 {
-		output["next_cursor"] = cursor
-		output["next"] = "More records exist: pass next_cursor as cursor to continue."
+		output.NextCursor = cursor
+		output.Next = "More records exist: pass next_cursor as cursor to continue."
 	} else {
-		output["next"] = "Get one record by its id for the full details."
+		output.Next = "Get one record by its id for the full details."
 	}
 	writeJSON(resp, 200, output)
 }
@@ -2847,7 +2913,7 @@ func HandleGetSecurityRecord(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	writeJSON(resp, 200, map[string]interface{}{"success": true, "kind": kind, "id": id, "record": record})
+	writeJSON(resp, 200, securityRecordResponse{Success: true, Kind: kind, Id: id, Record: record})
 }
 
 // PATCH /api/v1/security/{kind}/{id}: merges the body into the record (nested objects merge, lists of
@@ -2919,7 +2985,7 @@ func HandleUpdateSecurityRecord(resp http.ResponseWriter, request *http.Request)
 		changed = append(changed, name)
 	}
 	sort.Strings(changed)
-	writeJSON(resp, 200, map[string]interface{}{"success": true, "kind": kind, "id": id, "changed": changed})
+	writeJSON(resp, 200, securityRecordUpdateResponse{Success: true, Kind: kind, Id: id, Changed: changed})
 }
 
 // POST /api/v1/security/incidents/{id}/comments {"text": "..."}: appends a comment as the caller
@@ -2964,7 +3030,11 @@ func HandleAddIncidentComment(resp http.ResponseWriter, request *http.Request) {
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	comments, _ := current["comments"].([]interface{})
-	current["comments"] = append(comments, map[string]interface{}{"author": user.Username, "timestamp": now, "text": strings.TrimSpace(input.Text)})
+	current["comments"] = append(comments, incidentComment{
+		Author:    user.Username,
+		Timestamp: now,
+		Text:      strings.TrimSpace(input.Text),
+	})
 	record["modified_time"] = now
 
 	if code, body := saveSecurityRecord(request, category, id, record); code >= 300 {
@@ -2972,5 +3042,5 @@ func HandleAddIncidentComment(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	writeJSON(resp, 200, map[string]interface{}{"success": true, "id": id, "comments": len(comments) + 1})
+	writeJSON(resp, 200, incidentCommentResponse{Success: true, Id: id, Comments: len(comments) + 1})
 }

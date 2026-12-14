@@ -18534,6 +18534,45 @@ func ValidateURLandModel(aiRequestUrl string, currentModel string) (string, stri
 
 type vertexAnthropicTransport struct{}
 
+// Anthropic Messages API request, as Vertex's :streamRawPredict takes it
+type anthropicMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type anthropicRequest struct {
+	AnthropicVersion string             `json:"anthropic_version"`
+	MaxTokens        int                `json:"max_tokens"`
+	Messages         []anthropicMessage `json:"messages"`
+	Stream           bool               `json:"stream"`
+	System           string             `json:"system,omitempty"`
+	Temperature      *float32           `json:"temperature,omitempty"`
+}
+
+// The OpenAI streaming chunk the openai client reads
+type openAIStreamDelta struct {
+	Content string `json:"content,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int               `json:"index"`
+	Delta        openAIStreamDelta `json:"delta"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
+type openAIStreamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type openAIStreamChunk struct {
+	Object  string               `json:"object"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
+}
+
 func isVertexAnthropic(model, url string) bool {
 	return strings.HasPrefix(model, "anthropic/") && strings.Contains(url, "googleapis.com")
 }
@@ -18588,13 +18627,8 @@ func openaiToAnthropicBody(in []byte) (string, []byte, error) {
 		return "", nil, err
 	}
 
-	type msg struct {
-		Role    string `json:"role"`
-		Content string `json:"content"`
-	}
-
 	system := []string{}
-	messages := []msg{}
+	messages := []anthropicMessage{}
 	for _, m := range oa.Messages {
 		text := ""
 		if json.Unmarshal(m.Content, &text) != nil {
@@ -18626,12 +18660,12 @@ func openaiToAnthropicBody(in []byte) (string, []byte, error) {
 		if len(messages) > 0 && messages[len(messages)-1].Role == role {
 			messages[len(messages)-1].Content += "\n\n" + text
 		} else {
-			messages = append(messages, msg{Role: role, Content: text})
+			messages = append(messages, anthropicMessage{Role: role, Content: text})
 		}
 	}
 
 	if len(messages) == 0 || messages[0].Role != "user" {
-		messages = append([]msg{{Role: "user", Content: "Continue."}}, messages...)
+		messages = append([]anthropicMessage{{Role: "user", Content: "Continue."}}, messages...)
 	}
 
 	maxTokens := oa.MaxTokens
@@ -18642,17 +18676,13 @@ func openaiToAnthropicBody(in []byte) (string, []byte, error) {
 		maxTokens = 16000
 	}
 
-	out := map[string]interface{}{
-		"anthropic_version": "vertex-2023-10-16",
-		"max_tokens":        maxTokens,
-		"messages":          messages,
-		"stream":            true,
-	}
-	if len(system) > 0 {
-		out["system"] = strings.Join(system, "\n\n")
-	}
-	if oa.Temperature != nil {
-		out["temperature"] = *oa.Temperature
+	out := anthropicRequest{
+		AnthropicVersion: "vertex-2023-10-16",
+		MaxTokens:        maxTokens,
+		Messages:         messages,
+		Stream:           true,
+		System:           strings.Join(system, "\n\n"),
+		Temperature:      oa.Temperature,
 	}
 
 	body, err := json.Marshal(out)
@@ -18663,11 +18693,15 @@ func openaiToAnthropicBody(in []byte) (string, []byte, error) {
 func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 	defer src.Close()
 
-	write := func(chunk map[string]interface{}) {
-		chunk["object"] = "chat.completion.chunk"
-		chunk["model"] = model
-		b, _ := json.Marshal(chunk)
-		fmt.Fprintf(dst, "data: %s\n\n", b)
+	write := func(chunk openAIStreamChunk) {
+		chunk.Object = "chat.completion.chunk"
+		chunk.Model = model
+		marshalled, err := json.Marshal(chunk)
+		if err != nil {
+			log.Printf("[ERROR] Vertex Anthropic: failed encoding a stream chunk: %s", err)
+			return
+		}
+		fmt.Fprintf(dst, "data: %s\n\n", marshalled)
 	}
 
 	inputTokens, outputTokens := 0, 0
@@ -18707,7 +18741,7 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 			inputTokens = ev.Message.Usage.InputTokens
 		case "content_block_delta":
 			if ev.Delta.Type == "text_delta" {
-				write(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"index": 0, "delta": map[string]string{"content": ev.Delta.Text}}}})
+				write(openAIStreamChunk{Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{Content: ev.Delta.Text}}}})
 			}
 		case "message_delta":
 			outputTokens = ev.Usage.OutputTokens
@@ -18715,14 +18749,21 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 			if ev.Delta.StopReason == "max_tokens" {
 				finish = "length"
 			}
-			write(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"index": 0, "delta": map[string]string{}, "finish_reason": finish}}})
+			write(openAIStreamChunk{Choices: []openAIStreamChoice{{Index: 0, FinishReason: finish}}})
 		case "error":
 			dst.CloseWithError(fmt.Errorf("vertex anthropic stream error: %s", ev.Error.Message))
 			return
 		}
 	}
 
-	write(map[string]interface{}{"choices": []interface{}{}, "usage": map[string]int{"prompt_tokens": inputTokens, "completion_tokens": outputTokens, "total_tokens": inputTokens + outputTokens}})
+	write(openAIStreamChunk{
+		Choices: []openAIStreamChoice{},
+		Usage: &openAIStreamUsage{
+			PromptTokens:     inputTokens,
+			CompletionTokens: outputTokens,
+			TotalTokens:      inputTokens + outputTokens,
+		},
+	})
 	fmt.Fprint(dst, "data: [DONE]\n\n")
 	dst.CloseWithError(scanner.Err())
 }
