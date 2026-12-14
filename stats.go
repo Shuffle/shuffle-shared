@@ -1356,6 +1356,52 @@ func getIncrementCacheLock(key string) *sync.Mutex {
 	return lockInterface.(*sync.Mutex)
 }
 
+func claimAllPendingOrgStats(orgId string) map[string]int {
+	claimed := map[string]int{}
+
+	candidateDataTypes := append([]string{}, PredictableDataTypes...)
+
+	if keyItems, err := mc.Get("stat_cache_keys_" + orgId); err == nil {
+		dumpedItems := []string{}
+		if err := json.Unmarshal(keyItems.Value, &dumpedItems); err == nil {
+			prefix := fmt.Sprintf("cache_%s_", orgId)
+			for _, fullKey := range dumpedItems {
+				if dataType := strings.TrimPrefix(fullKey, prefix); dataType != fullKey {
+					candidateDataTypes = append(candidateDataTypes, dataType)
+				}
+			}
+		}
+	}
+
+	for _, dataType := range candidateDataTypes {
+		key := fmt.Sprintf("cache_%s_%s", orgId, dataType)
+
+		item, getErr := mc.Get(key)
+		if getErr != nil {
+			continue
+		}
+
+		value, parseErr := strconv.ParseUint(string(item.Value), 10, 64)
+		if parseErr != nil || value == 0 {
+			continue
+		}
+
+		casErr := mc.CompareAndSwap(&gomemcache.Item{
+			Key:        key,
+			Value:      []byte("0"),
+			Expiration: 86400 * 30,
+			CasID:      item.CasID,
+		})
+
+		if casErr == nil {
+			claimed[dataType] = int(value)
+		}
+		// CAS conflict: someone incremented since our Get - skip this key this round.
+	}
+
+	return claimed
+}
+
 // Rudementary caching system. WILL go wrong at times without sharding.
 // It's only good for the user in cloud, hence wont bother for a while
 // Optional input is the amount to increment
@@ -1451,8 +1497,6 @@ func IncrementCache(ctx context.Context, orgId, dataType string, amount ...int) 
 			}
 		}
 
-		tsKey := key + "_ts"
-
 		newValue, incErr := mc.Increment(key, uint64(incrementAmount))
 		if incErr == gomemcache.ErrCacheMiss {
 			// Key doesn't exist yet. Create it atomically; if another instance wins this race,
@@ -1475,14 +1519,6 @@ func IncrementCache(ctx context.Context, orgId, dataType string, amount ...int) 
 				log.Printf("[ERROR] Failed creating increment cache for key %s: %s", key, addErr)
 					return
 				}
-
-			// Best-effort: stamp the start of this accumulation window. If another instance
-			// already created it, leave their window alone.
-			_ = mc.Add(&gomemcache.Item{
-				Key:        tsKey,
-				Value:      []byte(strconv.FormatInt(time.Now().Unix(), 10)),
-					Expiration: 86400 * 30,
-			})
 		} else if incErr != nil {
 			// The key exists but Increment couldn't parse it as a plain number - almost
 			// certainly a leftover value from before this format change (the old JSON
@@ -1532,75 +1568,68 @@ func IncrementCache(ctx context.Context, orgId, dataType string, amount ...int) 
 				log.Printf("[ERROR] Failed migrating legacy cache value for key %s after retries - dropping this increment", key)
 					return
 				}
+		}
 
+		// Decide whether it's time to sweep every stat key this org currently has pending in
+		// memcache and push them to Datastore in ONE transaction, instead of one transaction per
+		// key. Memcache has no multi-key atomic increment, so each key is still claimed
+		// independently and atomically (read + CAS-to-zero, see claimAllPendingOrgStats) - only
+		// the Datastore write itself is batched across whatever keys are pending when this org's
+		// flush window opens. Gated at the org level (not per key) via orgTsKey so only one
+		// caller across all pods performs the sweep+write per window; everyone else's increment
+		// has already landed safely in memcache and gets picked up on the next window.
+		if newValue > uint64(dbInterval) {
+			orgTsKey := "org_dump_ts_" + orgId
+
+			tsItem, tsErr := mc.Get(orgTsKey)
+			if tsErr == gomemcache.ErrCacheMiss {
+				// First pending key seen for this org - start the pacing window, no flush yet.
 			_ = mc.Add(&gomemcache.Item{
-				Key:        tsKey,
+					Key:        orgTsKey,
 				Value:      []byte(strconv.FormatInt(time.Now().Unix(), 10)),
 				Expiration: 86400 * 30,
 			})
-		}
-
-		// Decide whether it's time to dump this key's accumulated amount to Datastore. Same
-		// pacing window as before (50-295s), just read from the sibling timestamp key instead of
-		// a field embedded in the value.
-		createdAt, tsErr := func() (int64, error) {
-			tsItem, err := mc.Get(tsKey)
-					if err != nil {
-				return 0, err
-			}
-			return strconv.ParseInt(string(tsItem.Value), 10, 64)
-		}()
-
-		if tsErr != nil {
-			// Missing/unreadable timestamp - restart the pacing window rather than treating it
-			// as "infinitely old" and dumping on every single call.
-			createdAt = time.Now().Unix()
-			_ = mc.Set(&gomemcache.Item{
-				Key:        tsKey,
-				Value:      []byte(strconv.FormatInt(createdAt, 10)),
-								Expiration: 86400 * 30,
-			})
+			} else if tsErr != nil {
+				log.Printf("[ERROR] Failed reading org dump timestamp for %s: %s", orgId, tsErr)
+			} else {
+				createdAt, parseErr := strconv.ParseInt(string(tsItem.Value), 10, 64)
+				if parseErr != nil {
+					createdAt = 0
 		}
 
 		randomSeconds := (rand.Intn(50) + 10) * 5 // to make the number longer
-		if newValue > uint64(dbInterval) && time.Now().Unix()-createdAt > int64(randomSeconds) {
-			// Try to atomically claim the current amount for dumping: read it fresh, then CAS it
-			// to zero. If the CAS succeeds, nobody incremented between our read and our reset, so
-			// the value we read is exactly correct to dump. If it fails, someone raced us - just
-			// skip this cycle; the next call that crosses the threshold will dump the (now
-			// larger) amount instead. Either way nothing is ever lost or double-counted.
-			if item, getErr := mc.Get(key); getErr == nil {
-				claimed, parseErr := strconv.ParseUint(string(item.Value), 10, 64)
-				if parseErr == nil && claimed > 0 {
+				if time.Now().Unix()-createdAt > int64(randomSeconds) {
+					// Claim this org's flush window by CAS-advancing its timestamp. If another
+					// instance wins the race, we just skip - they're doing the sweep instead.
 					casErr := mc.CompareAndSwap(&gomemcache.Item{
-							Key:        key,
-						Value:      []byte("0"),
-							Expiration: 86400 * 30,
-						CasID:      item.CasID,
-					})
-
-					if casErr == nil {
-						_ = mc.Set(&gomemcache.Item{
-							Key:        tsKey,
+						Key:        orgTsKey,
 							Value:      []byte(strconv.FormatInt(time.Now().Unix(), 10)),
 							Expiration: 86400 * 30,
+						CasID:      tsItem.CasID,
 						})
 
-						if dumpErr := IncrementCacheDump(ctx, orgId, dataType, int(claimed)); dumpErr != nil {
-							log.Printf("[ERROR] Failed dumping cache for key %s: %s", key, dumpErr)
-							// Don't lose the claimed amount - add it back atomically.
-							if _, reAddErr := mc.Increment(key, claimed); reAddErr == gomemcache.ErrCacheMiss {
+					if casErr == nil {
+						claimed := claimAllPendingOrgStats(orgId)
+						if len(claimed) > 0 {
+							if dumpErr := IncrementCacheDumpBatch(ctx, orgId, claimed); dumpErr != nil {
+								log.Printf("[ERROR] Failed batch-dumping cache for org %s: %s", orgId, dumpErr)
+								// Don't lose any claimed amount - add every key back atomically.
+								for failedDataType, failedAmount := range claimed {
+									failedKey := fmt.Sprintf("cache_%s_%s", orgId, failedDataType)
+									if _, reAddErr := mc.Increment(failedKey, uint64(failedAmount)); reAddErr == gomemcache.ErrCacheMiss {
 								if addErr := mc.Add(&gomemcache.Item{
-						Key:        key,
-									Value:      []byte(strconv.FormatUint(claimed, 10)),
+											Key:        failedKey,
+											Value:      []byte(strconv.FormatUint(uint64(failedAmount), 10)),
 						Expiration: 86400 * 30,
 								}); addErr == gomemcache.ErrNotStored {
-									_, _ = mc.Increment(key, claimed)
+											_, _ = mc.Increment(failedKey, uint64(failedAmount))
 					}
 				}
 						}
 					}
-					// CAS conflict: someone incremented since our Get - skip this cycle.
+						}
+					}
+					// CAS conflict: another instance already claimed this org's flush window.
 				}
 			}
 		}

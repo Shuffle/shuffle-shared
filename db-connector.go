@@ -975,17 +975,27 @@ func cascadeStatsToManagerOrgs(ctx context.Context, tmpOrgDetail *Org, dataType 
 	}
 }
 
+// IncrementCacheDump writes a single data type's pending increment for one org to Datastore.
+// Kept as a thin wrapper around IncrementCacheDumpBatch (a map with just this one entry) so the
+// two direct single-key callers (the non-memcache fallback path, and force-dumps like the
+// agent_max_loops_hit call in ai.go) behave exactly as before, sharing the same write path as the
+// batched memcache sweep instead of a separately-maintained copy of the same logic.
 func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...int) error {
+	dbDumpInterval := int(dbInterval)
+	if len(amount) > 0 && amount[0] > 0 {
+		dbDumpInterval = amount[0]
+	}
+
+	return IncrementCacheDumpBatch(ctx, orgId, map[string]int{dataType: dbDumpInterval})
+}
+
+func IncrementCacheDumpBatch(ctx context.Context, orgId string, amounts map[string]int) error {
+	if len(amounts) == 0 {
+		return nil
+	}
 
 	nameKey := "org_statistics"
 	orgStatistics := &ExecutionInfo{}
-
-	dbDumpInterval := uint(dbInterval)
-	if len(amount) > 0 {
-		if amount[0] > 0 {
-			dbDumpInterval = uint(amount[0])
-		}
-	}
 
 	// Get the org
 	tmpOrgDetail, err := GetOrg(ctx, orgId)
@@ -1029,7 +1039,9 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 			// Init the org stats if it doesn't exist
 			if res.StatusCode == 404 {
 				orgStatistics.OrgId = orgId
-				orgStatistics = HandleIncrement(dataType, orgStatistics, dbDumpInterval)
+				for dataType, amount := range amounts {
+					orgStatistics = HandleIncrement(dataType, orgStatistics, uint(amount))
+				}
 				orgStatistics = handleDailyCacheUpdate(orgStatistics)
 
 				marshalledData, err := json.Marshal(orgStatistics)
@@ -1065,7 +1077,9 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 			orgStatistics.OrgId = orgId
 		}
 
-		orgStatistics = HandleIncrement(dataType, orgStatistics, dbDumpInterval)
+		for dataType, amount := range amounts {
+			orgStatistics = HandleIncrement(dataType, orgStatistics, uint(amount))
+		}
 		orgStatistics = handleDailyCacheUpdate(orgStatistics)
 
 		// Set the data back in the database
@@ -1087,6 +1101,7 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 		for i := 0; i < maxRetries; i++ {
 			concurrentTxn = false
 			schemaMismatch = false
+			orgStatistics = &ExecutionInfo{}
 
 			tx, err := project.Dbclient.NewTransaction(ctx)
 			if err != nil {
@@ -1121,7 +1136,9 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 				orgStatistics.OrgId = orgId
 			}
 
-			orgStatistics = HandleIncrement(dataType, orgStatistics, dbDumpInterval)
+			for dataType, amount := range amounts {
+				orgStatistics = HandleIncrement(dataType, orgStatistics, uint(amount))
+			}
 			orgStatistics = handleDailyCacheUpdate(orgStatistics)
 
 			// Transaction control
@@ -1182,19 +1199,25 @@ func IncrementCacheDump(ctx context.Context, orgId, dataType string, amount ...i
 
 	}
 
-	cascadeStatsToManagerOrgs(ctx, tmpOrgDetail, dataType, dbDumpInterval)
+	// Only cascade to manager orgs once this org's own write has actually committed - see
+	// cascadeStatsToManagerOrgs for why this can't happen before the attempt. Each data type
+	// cascades with its own amount.
+	for dataType, amount := range amounts {
+		cascadeStatsToManagerOrgs(ctx, tmpOrgDetail, dataType, uint(amount))
+	}
 
 	// Could use cache for everything, really
+	//
+	// This only refreshes the secondary read-cache - the real write already committed above.
+	// Never return an error from here: the caller treats any non-nil error as "the write
+	// failed" and re-adds every claimed amount back into memcache for a retry, which would
+	// double-count everything in this batch once it's written again on the next flush.
 	if project.CacheDb {
 		cacheKey := fmt.Sprintf("%s_%s", nameKey, orgId)
 		data, err := json.Marshal(orgStatistics)
 		if err != nil {
 			log.Printf("[WARNING] Failed marshalling in set org stats: %s", err)
-			return err
-		}
-
-		err = SetCache(ctx, cacheKey, data, 30)
-		if err != nil {
+		} else if err := SetCache(ctx, cacheKey, data, 30); err != nil {
 			log.Printf("[WARNING] Failed setting cache for org stats '%s': %s", cacheKey, err)
 		}
 	}
