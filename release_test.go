@@ -1,6 +1,7 @@
 package shuffle
 
 import (
+	"unicode/utf8"
 	"bytes"
 	"cloud.google.com/go/datastore"
 	pb "cloud.google.com/go/datastore/apiv1/datastorepb"
@@ -5144,5 +5145,34 @@ func TestUnifiedMCPRunTarget(t *testing.T) {
 	// No environment = the org default, without a lookup
 	if env, reason := resolveUnifiedMCPEnvironment(context.Background(), "org", ""); env != "" || reason != "" {
 		t.Errorf("empty environment: got %q, %q", env, reason)
+	}
+}
+
+// ---- Cutting long text without splitting a character ----
+
+func TestTruncateUTF8(t *testing.T) {
+	if got := truncateUTF8("héllo", 2); got != "h" {
+		t.Fatalf("cut inside é should back up to 'h', got %q", got)
+	}
+	if got := truncateUTF8("abc", 10); got != "abc" {
+		t.Fatalf("short text should be unchanged, got %q", got)
+	}
+
+	// More bytes than the budget but fewer characters: this panicked with []rune(x)[:budget]
+	multibyte := strings.Repeat("é", 1500) + strings.Repeat("日本", 500)
+	for _, budget := range []int{1, 79, 2000, 2999} {
+		if got := truncateUTF8(multibyte, budget); !utf8.ValidString(got) || len(got) > budget {
+			t.Fatalf("budget %d: invalid or too long result (%d bytes)", budget, len(got))
+		}
+	}
+
+	if shrunk, ok := shrinkAgentHistoryValue(multibyte, 2000, 10, 0).(string); !ok || !utf8.ValidString(shrunk) {
+		t.Fatalf("history value shrink returned invalid text")
+	}
+	if shrunk := shrinkAgentHistoryText(multibyte, 2000); !utf8.ValidString(shrunk) {
+		t.Fatalf("history text shrink returned invalid text")
+	}
+	if got := catalogTruncate(strings.Repeat("日", 100), 100); !utf8.ValidString(got) {
+		t.Fatalf("catalogTruncate returned invalid text")
 	}
 }

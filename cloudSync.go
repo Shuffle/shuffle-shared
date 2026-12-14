@@ -2339,7 +2339,7 @@ func getBackendBaseUrl() string {
 func getAgentOrgUser(ctx context.Context, execution WorkflowExecution) User {
 	var minUser User
 	org, err := GetOrg(ctx, execution.ExecutionOrg)
-	if err == nil && len(org.Users) > 0 {
+	if err == nil && org != nil && len(org.Users) > 0 {
 		minUser = org.Users[0] // Grabbing the first user, Is this the right way to do it ?
 	} else {
 		minUser = User{Username: execution.Workflow.Owner}
@@ -2360,10 +2360,12 @@ func resolveAgentDecisionApp(ctx context.Context, execution WorkflowExecution, m
 
 	if project.CacheDb {
 		if cachedId, cacheErr := GetCache(ctx, cacheKey); cacheErr == nil {
-			if app, appErr := GetApp(ctx, string(cachedId.([]uint8)), minUser, false); appErr == nil {
-				return *app, true
+			if cachedBytes, ok := cachedId.([]uint8); ok {
+				if app, appErr := GetApp(ctx, string(cachedBytes), minUser, false); appErr == nil && app != nil {
+					return *app, true
+				}
 			}
-			// Cache hit but GetApp failed; fall through to full lookup
+			// Unexpected cache value or GetApp failed; fall through to full lookup
 		}
 	}
 
@@ -2380,7 +2382,7 @@ func resolveAgentDecisionApp(ctx context.Context, execution WorkflowExecution, m
 
 	if project.Environment == "cloud" {
 		if algoliaApp, err := HandleAlgoliaAppSearch(ctx, tool); err == nil && len(algoliaApp.ObjectID) > 0 {
-			if foundApp, err := GetApp(ctx, algoliaApp.ObjectID, minUser, false); err == nil {
+			if foundApp, err := GetApp(ctx, algoliaApp.ObjectID, minUser, false); err == nil && foundApp != nil {
 				return *foundApp, true
 			}
 		}
@@ -2687,7 +2689,7 @@ func sendDirectAppAction(execution WorkflowExecution, decision AgentDecision, re
 		// The agent and the user only see this error, so say where it came from and what it means
 		body := strings.TrimSpace(string(respBody))
 		if len(body) > 500 {
-			body = body[:500] + "..."
+			body = truncateUTF8(body, 500) + "..."
 		}
 		reason := fmt.Sprintf("Shuffle backend %s returned HTTP %d before the %s app was called: %s", baseURL, resp.StatusCode, resolvedAppName, body)
 		if strings.Contains(body, "execution mapping") || strings.Contains(body, "doesn't exist") {

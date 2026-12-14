@@ -7853,9 +7853,7 @@ func shrinkAgentHistoryText(text string, budget int) string {
 		}
 	}
 
-	if len(shrunk) > budget {
-		shrunk = string([]rune(shrunk)[:budget])
-	}
+	shrunk = truncateUTF8(shrunk, budget)
 
 	return fmt.Sprintf("%s [shortened for history: %d of %d characters. A repeat call shows the same; for more, call it with narrower parameters]", shrunk, len(shrunk), len(text))
 }
@@ -7885,7 +7883,9 @@ func shrinkAgentHistoryValue(value interface{}, maxString, maxItems, depth int) 
 		if len(typed) <= maxString {
 			return typed
 		}
-		return fmt.Sprintf("%s... [+%d characters]", string([]rune(typed)[:maxString]), len(typed)-maxString)
+
+		kept := truncateUTF8(typed, maxString)
+		return fmt.Sprintf("%s... [+%d characters]", kept, len(typed)-len(kept))
 	}
 
 	return value
@@ -8569,7 +8569,7 @@ func readableApprovalTargets(targets []string) string {
 			break
 		}
 		if len(target) > 80 {
-			target = target[:80] + "..."
+			target = truncateUTF8(target, 80) + "..."
 		}
 		shown = append(shown, target)
 	}
@@ -8681,7 +8681,7 @@ func builderRunFingerprint(ctx context.Context, execution WorkflowExecution, dec
 	}
 
 	workflow, err := GetWorkflow(ctx, workflowId)
-	if err != nil {
+	if err != nil || workflow == nil {
 		return workflowId + ":unknown:" + decision.RunDetails.Id
 	}
 
@@ -8703,7 +8703,7 @@ func builderRunFingerprint(ctx context.Context, execution WorkflowExecution, dec
 		}
 
 		safety := "write"
-		if app, err := GetApp(ctx, action.AppID, user, false); err == nil {
+		if app, err := GetApp(ctx, action.AppID, user, false); err == nil && app != nil {
 			if entry := findCatalogEntry(getAppActionCatalog(ctx, *app), action.Name); entry != nil {
 				safety = entry.Safety
 			}

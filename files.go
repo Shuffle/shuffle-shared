@@ -2366,7 +2366,12 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 
 	upload := bytes.Buffer{}
 	writer := multipart.NewWriter(&upload)
-	part, _ := writer.CreateFormFile("shuffle_file", strings.TrimSpace(input.Filename))
+	part, err := writer.CreateFormFile("shuffle_file", strings.TrimSpace(input.Filename))
+	if err != nil {
+		log.Printf("[ERROR] Failed creating upload form for text file %s: %s", created.Id, err)
+		writeSecurityRecords(resp, 500, map[string]interface{}{"success": false, "reason": "Failed preparing the file upload"})
+		return
+	}
 	part.Write([]byte(input.Content))
 	writer.Close()
 

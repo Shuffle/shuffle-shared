@@ -2,6 +2,7 @@ package shuffle
 
 import (
 	"math"
+	"unicode/utf8"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -20619,8 +20620,8 @@ func handleAgentDecisionStreamResult(workflowExecution WorkflowExecution, action
 			log.Printf("[INFO][%s] Handling result parked while the LLM lock was held (%s)", workflowExecution.ExecutionId, pendingResult.Status)
 			go func() {
 				freshExec, err := GetWorkflowExecution(context.Background(), workflowExecution.ExecutionId)
-				if err != nil {
-					log.Printf("[ERROR][%s] Failed loading execution for parked result: %s", workflowExecution.ExecutionId, err)
+				if err != nil || freshExec == nil {
+					log.Printf("[ERROR][%s] Failed loading execution for parked result: %v", workflowExecution.ExecutionId, err)
 					return
 				}
 				if _, _, err := handleAgentDecisionStreamResult(*freshExec, pendingResult); err != nil {
@@ -39437,10 +39438,27 @@ func catalogKey(value string) string {
 	return b.String()
 }
 
+// The first maxBytes bytes of value, cut back to a character boundary so a multi-byte
+// character (accents, CJK, emoji) is never split into invalid UTF-8.
+func truncateUTF8(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
+}
+
 func catalogTruncate(value string, max int) string {
 	value = strings.TrimSpace(value)
 	if len(value) > max {
-		return value[:max] + "..."
+		return truncateUTF8(value, max) + "..."
 	}
 	return value
 }
@@ -40473,7 +40491,7 @@ func HandleGetCurrentUser(resp http.ResponseWriter, request *http.Request) {
 		}
 
 		entry := map[string]interface{}{"id": orgId, "active": orgId == user.ActiveOrg.Id}
-		if org, err := GetOrg(ctx, orgId); err == nil {
+		if org, err := GetOrg(ctx, orgId); err == nil && org != nil {
 			entry["name"] = org.Name
 			if len(org.CreatorOrg) > 0 {
 				entry["parent_org_id"] = org.CreatorOrg
@@ -41424,6 +41442,9 @@ func runWorkflowBuilderRequest(builderRequest workflowBuilderRequest, apikey, or
 	recorder := httptest.NewRecorder()
 	if builderRequest.Handler != nil {
 		builderRequest.Handler(recorder, request)
+	} else if InternalRouter == nil {
+		recorder.WriteHeader(500)
+		recorder.Write([]byte(`{"success": false, "reason": "Internal router not ready"}`))
 	} else {
 		InternalRouter.ServeHTTP(recorder, request)
 	}
@@ -41542,7 +41563,9 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 	fail := func(reason string, extra ...interface{}) map[string]interface{} {
 		output := map[string]interface{}{"success": false, "reason": reason}
 		for i := 0; i+1 < len(extra); i += 2 {
-			output[extra[i].(string)] = extra[i+1]
+			if key, ok := extra[i].(string); ok {
+				output[key] = extra[i+1]
+			}
 		}
 		return output
 	}
@@ -41608,6 +41631,9 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 	runRequest.Header.Set("Authorization", "Bearer "+token)
 	runRequest.Header.Set("Org-Id", user.ActiveOrg.Id)
 	runRequest.Header.Set("Content-Type", "application/json")
+	if InternalRouter == nil {
+		return fail("Internal router not ready")
+	}
 	recorder := httptest.NewRecorder()
 	InternalRouter.ServeHTTP(recorder, runRequest)
 
@@ -41620,7 +41646,7 @@ func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, arg
 
 	// ponytail: MCP has no agent run to keep large results in, so they're cut at 60k characters
 	if len(raw) > 60000 {
-		output["result"] = string(raw[:60000])
+		output["result"] = truncateUTF8(string(raw), 60000)
 		output["truncated"] = fmt.Sprintf("The result was %d characters; only the first 60000 are shown. Narrow the request (filters, limits) to see the rest.", len(raw))
 		return output
 	}
