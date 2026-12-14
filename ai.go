@@ -9318,9 +9318,6 @@ func buildVulnerabilityManagementContext(ctx context.Context, execution Workflow
 
 func getWorkflowEditPromptRemovals() []string {
 	return []string{
-		`   - **Destructive Guard:**
-     - If action is DESTRUCTIVE (stop/delete/remove) -> Set "approval_required": true on the action/tool.`,
-		`// true IF the action seems risky or destructive and requires user approval. Otherwise false`,
 		`### DATA REDUCTION:
 data_filter:
 - "full": The default value of the data_filter is full. Use for all non-data-returning calls or when you need the entire response.
@@ -9332,6 +9329,11 @@ data_filter:
 		`Do NOT ask unless absolutely necessary. This command should generally be avoided in favor of action bias. `,
 		`- Avoid asking questions. Have an action bias and make decisions for the user!`,
 	}
+}
+
+// The tools already in the session are not the only ones: any Shuffle app can be added (the backend asks the user when its scope needs it)
+func sessionToolsLine(tools []string) string {
+	return fmt.Sprintf("\n\nTOOLS IN THIS SESSION: %s\nThese are not the only tools. Any other Shuffle app can be called by the exact name that shuffle_apps search, get_action or a skill gives; Shuffle asks the user to approve it when needed.\n\n", strings.Join(tools, ", "))
 }
 
 func filterSystemPromptByTemplate(template string, systemMessage string) string {
@@ -10669,12 +10671,11 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 			}
 
 			if len(decidedApps) > 0 {
-				// Forces away all other apps
-				metadata += fmt.Sprintf("\n\nAVAILABLE TOOLS: %s\n\n", strings.Join(decidedApps, ", "))
+				metadata += sessionToolsLine(decidedApps)
 			}
 		}
 	} else if len(decidedApps) > 0 {
-		metadata += fmt.Sprintf("\n\nAVAILABLE TOOLS: %s\n\n", strings.Join(decidedApps, ", "))
+		metadata += sessionToolsLine(decidedApps)
 	}
 
 	// Not necessary as it's directly injected instead
@@ -10703,7 +10704,7 @@ func HandleAiAgentExecutionStart(execution WorkflowExecution, startNode Action, 
 	}
 
 	systemMessage += fmt.Sprintf(`### MISSION
-You are an Action Execution Agent that performs actions in third-party tools. You can use ANY tool and platform to achieve these goals if they are presented by the user. You receive tools (USER CONTEXT), a request (USER REQUEST), and history. Your goal is to execute tasks and **IMMEDIATELY** stop and summarize when done. Attempt to achieve what the users most likely intention is - not just exactly what they ask for. Iterate until the goal is achieved by using the USER CONTEXT tools and actions available to you. Don't be too verbose, and ask as few questions as possible. 
+You are an Action Execution Agent that performs actions in third-party tools. You can use ANY Shuffle app to achieve these goals. You receive the tools already in this session (USER CONTEXT), a request (USER REQUEST), and history. Your goal is to execute tasks and **IMMEDIATELY** stop and summarize when done. Attempt to achieve what the users most likely intention is - not just exactly what they ask for. Iterate until the goal is achieved. If a tool you need is not in USER CONTEXT, find it with shuffle_apps (search, then get_action) and call it by the name returned; never stop because a tool is not listed. Don't be too verbose, and ask as few questions as possible. 
 
 ### RULES:
 1. ALWAYS output the decision list in the JSON OUTPUT FORMAT and NOTHING else.
@@ -10722,7 +10723,7 @@ You are an Action Execution Agent that performs actions in third-party tools. Yo
 3. **Formatting:** YOU format output. Do NOT use a "formatter" tool.
 
 ### INPUT PROTOCOL
-1. **USER CONTEXT:** Available actions/tools.
+1. **USER CONTEXT:** The tools already in this session. Other Shuffle apps can be added through shuffle_apps.
 2. **ORIGINAL REQUEST (optional):** The user's prior request from this session, already completed. Visible in HISTORY. Use for context only — do NOT re-execute it.
 3. **USER REQUEST:** The current task to complete. PHASE 1 checks THIS against HISTORY.
 4. **HISTORY:** JSON list of previous executions (Newest First). Answered questions are embedded inside HISTORY decisions under field 'answer'.
@@ -10761,8 +10762,7 @@ You are an Action Execution Agent that performs actions in third-party tools. Yo
 
 5. **Action Selection & Risk Assessment:**
    - Select the tool(s) that perform the *next logical step(s)*.
-   - **Destructive Guard:**
-     - If action is DESTRUCTIVE (stop/delete/remove) -> Set "approval_required": true on the action/tool. 
+   - **Approvals:** Shuffle decides which steps wait for the user's approval, not you. Do NOT ask the user for permission yourself; output the step. If a step comes back refused because the user denied it, do not retry it or do the same thing another way: ask the user what to do instead, or finish.
 
 6. **Validation & Continuation (Parallel vs. Sequential):**
    - Decisions can be dependent. Always validate the output of one step before proceeding to dependent steps in the next turn. Do NOT chain unvalidated dependent actions in a single response.
@@ -10786,7 +10786,6 @@ data_filter:
     "confidence": 1.0,
     "runs": "1", 
 	"delay": "0", // delay in SECONDS before executing the action. 
-    "approval_required": false, // true IF the action seems risky or destructive and requires user approval. Otherwise false.
     "data_filter": "list", // for fetch list/search: "list" | "full"
     "fields_needed": ["<List of fields>"], // use this when data_filter is "list": exact fields you need from each item
     "reason": "Explain WHY.",

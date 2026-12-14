@@ -28047,14 +28047,26 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 										workflowExecution.CompletedAt = 0
 									}
 
+									// The finish being replaced holds the agent's answer; keep it so the chat can still show it after a reload
+									previousAnswer := unmarshalledDecision.Output
+									for _, field := range decision.Fields {
+										if field.Key == "output" && len(field.Value) > 0 {
+											previousAnswer = field.Value
+										}
+									}
+
 									unmarshalledDecision.Status = "RUNNING"
 									unmarshalledDecision.Output = ""
+									// "continue" stays first: readers check Fields[0]
 									decision.Fields = []Valuereplace{
 										Valuereplace{
 											Key:    "continue",
 											Value:  "How do you want to continue?",
 											Answer: value,
 										},
+									}
+									if len(previousAnswer) > 0 {
+										decision.Fields = append(decision.Fields, Valuereplace{Key: "output", Value: previousAnswer})
 									}
 
 									decision.Action = "ask"
@@ -40217,7 +40229,8 @@ func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
 	params := request.URL.Query()
 	query := strings.TrimSpace(params.Get("query"))
 	appFilter := strings.TrimSpace(params.Get("app"))
-	includeInternal := params.Get("include_internal") == "true"
+	// Agents must find Shuffle's own apps (workflow builder, incidents, ...); pass include_internal=false to leave them out
+	includeInternal := params.Get("include_internal") != "false"
 	limit, _ := strconv.Atoi(params.Get("limit"))
 
 	apps, orgApps := getCatalogCandidateApps(ctx, user, query, appFilter, includeInternal)
@@ -40379,7 +40392,7 @@ func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
 	actionName, _ := neturl.PathUnescape(location[6])
 
 	ctx := GetContext(request)
-	allApps := getCatalogApps(ctx, user, request.URL.Query().Get("include_internal") == "true")
+	allApps := getCatalogApps(ctx, user, request.URL.Query().Get("include_internal") != "false")
 	apps := resolveAgentApps(ctx, user, allApps, []string{appRef}, []string{appRef})
 	if len(apps) == 0 {
 		writeSecurityRecords(resp, 404, map[string]interface{}{"success": false, "reason": fmt.Sprintf("App '%s' not found. Use search_actions to find it.", catalogTruncate(appRef, 80))})

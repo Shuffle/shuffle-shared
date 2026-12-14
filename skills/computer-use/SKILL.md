@@ -48,5 +48,5 @@ When choosing one or more hostnames, NEVER guess which host. When available, ALW
 - STAGNATION PROTOCOL: If the screenshot does not change after an action:
   1. Do not repeat the action.
   2. Attempt to scroll or use keyboard navigation (e.g., press 'Tab' or 'Enter').
-  3. If stuck for >3 turns on the same screen, set approval_required: true 
+  3. If stuck for >3 turns on the same screen, finish and describe the screen and what blocked you.
 - ACCESSIBILITY & POP-UPS: Always resolve overlays, cookie banners, or modal dialogs before trying to interact with background content.
