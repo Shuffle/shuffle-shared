@@ -5238,6 +5238,39 @@ func TestBuilderToolAndAppMatching(t *testing.T) {
 	}
 }
 
+// Shuffle's own apps are ready with no saved auth; other apps that need auth are not
+func TestCatalogReadinessInternalApps(t *testing.T) {
+	cacheEnabled := project.CacheDb
+	project.CacheDb = true
+	defer func() { project.CacheDb = cacheEnabled }()
+
+	orgId := "catalog_readiness_release_tests"
+	if err := SetCache(context.Background(), "workflowappauth_"+orgId, []byte(`[]`), 60); err != nil {
+		t.Fatalf("failed seeding auths: %s", err)
+	}
+
+	apps := []WorkflowApp{}
+	for appId := range internalAgentApps {
+		apps = append(apps, WorkflowApp{ID: appId, Authentication: Authentication{Required: true}})
+	}
+	others := map[string]bool{"gmail_test_id": true, "no_auth_test_id": false, appManagementAppId: true}
+	for appId, required := range others {
+		apps = append(apps, WorkflowApp{ID: appId, Authentication: Authentication{Required: required}})
+	}
+
+	ready := getCatalogReadiness(context.Background(), orgId, apps)
+	for appId := range internalAgentApps {
+		if !ready[appId] {
+			t.Errorf("internal app %s should be ready", appId)
+		}
+	}
+	for appId, required := range others {
+		if ready[appId] == required {
+			t.Errorf("app %s: ready=%v with auth required=%v", appId, ready[appId], required)
+		}
+	}
+}
+
 // ---- Response structs keep the JSON the map versions sent ----
 
 func TestResponseStructsKeepJSONKeys(t *testing.T) {

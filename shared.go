@@ -40172,7 +40172,9 @@ func getCatalogReadiness(ctx context.Context, orgId string, apps []WorkflowApp) 
 
 	ready := map[string]bool{}
 	for _, app := range apps {
-		ready[app.ID] = !app.Authentication.Required
+		// Shuffle's own apps declare auth, but the backend fills it in, so the org never saves any
+		_, internal := internalAgentApps[app.ID]
+		ready[app.ID] = internal || !app.Authentication.Required
 		for _, auth := range orgAuths {
 			if auth.App.ID == app.ID || strings.EqualFold(auth.App.Name, app.Name) {
 				ready[app.ID] = true
