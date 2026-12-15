@@ -3161,11 +3161,7 @@ func getBuilderLookupReadyApps(decisions []AgentDecision) []AppActionResponse {
 		switch {
 		// Catalog responses: search_actions rows and get_action entries carry app, app_id and ready
 		case strings.Contains(action, "searchactions") || strings.Contains(action, "searchappactions"):
-			wrapped := struct {
-				Body struct {
-					Results []CatalogSearchHit `json:"results"`
-				} `json:"body"`
-			}{}
+			wrapped := searchActionsRunResult{}
 			if json.Unmarshal([]byte(previous.RunDetails.RawResponse), &wrapped) != nil {
 				continue
 			}
@@ -3189,12 +3185,7 @@ func getBuilderLookupReadyApps(decisions []AgentDecision) []AppActionResponse {
 // A builder chat that creates a workflow becomes part of it: the workflow ID goes in the run's
 // execution_argument, which the editor's chat history groups by and later turns build on.
 func linkBuilderRunToCreatedWorkflow(ctx context.Context, executionId string, rawResponse string) {
-	parsed := struct {
-		Body struct {
-			WorkflowId string `json:"workflow_id"`
-			Id         string `json:"id"`
-		} `json:"body"`
-	}{}
+	parsed := createdWorkflowRunResult{}
 	if err := json.Unmarshal([]byte(rawResponse), &parsed); err != nil {
 		return
 	}

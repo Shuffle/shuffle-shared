@@ -8036,11 +8036,7 @@ func parseAgentSkill(dir string) (agentSkill, error) {
 		return agentSkill{}, errors.New("SKILL.md must start with --- frontmatter")
 	}
 
-	frontmatter := struct {
-		Name        string            `yaml:"name"`
-		Description string            `yaml:"description"`
-		Metadata    map[string]string `yaml:"metadata"`
-	}{}
+	frontmatter := skillFrontmatter{}
 	if err := yamlv3.Unmarshal([]byte(parts[1]), &frontmatter); err != nil {
 		return agentSkill{}, err
 	}
@@ -8917,12 +8913,7 @@ func countBuilderActionNodesAdded(decision AgentDecision) int {
 			continue
 		}
 
-		body := struct {
-			Operations []struct {
-				Op       string `json:"op"`
-				NodeType string `json:"node_type"`
-			} `json:"operations"`
-		}{}
+		body := builderEditBody{}
 		if err := json.Unmarshal([]byte(field.Value), &body); err != nil {
 			return 0
 		}
@@ -18601,16 +18592,7 @@ func (vertexAnthropicTransport) RoundTrip(req *http.Request) (*http.Response, er
 }
 
 func openaiToAnthropicBody(in []byte) (string, []byte, error) {
-	var oa struct {
-		Model               string   `json:"model"`
-		MaxTokens           int      `json:"max_tokens"`
-		MaxCompletionTokens int      `json:"max_completion_tokens"`
-		Temperature         *float32 `json:"temperature"`
-		Messages            []struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
+	var oa openAIChatRequest
 	if err := json.Unmarshal(in, &oa); err != nil {
 		return "", nil, err
 	}
@@ -18702,25 +18684,7 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 			continue
 		}
 
-		var ev struct {
-			Type    string `json:"type"`
-			Message struct {
-				Usage struct {
-					InputTokens int `json:"input_tokens"`
-				} `json:"usage"`
-			} `json:"message"`
-			Delta struct {
-				Type       string `json:"type"`
-				Text       string `json:"text"`
-				StopReason string `json:"stop_reason"`
-			} `json:"delta"`
-			Usage struct {
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-			Error struct {
-				Message string `json:"message"`
-			} `json:"error"`
-		}
+		var ev anthropicStreamEvent
 		if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &ev) != nil {
 			continue
 		}

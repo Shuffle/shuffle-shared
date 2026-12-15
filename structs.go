@@ -6534,6 +6534,38 @@ type getActionRunResult struct {
 	} `json:"body"`
 }
 
+// A search_actions result as stored on an earlier step
+type searchActionsRunResult struct {
+	Body struct {
+		Results []CatalogSearchHit `json:"results"`
+	} `json:"body"`
+}
+
+// A builder step's response that created a workflow, see linkBuilderRunToCreatedWorkflow in cloudSync.go
+type createdWorkflowRunResult struct {
+	Body struct {
+		WorkflowId string `json:"workflow_id"`
+		Id         string `json:"id"`
+	} `json:"body"`
+}
+
+// The body of a builder edit_workflow step, for counting the nodes it adds
+type builderEditBody struct {
+	Operations []struct {
+		Op       string `json:"op"`
+		NodeType string `json:"node_type"`
+	} `json:"operations"`
+}
+
+// ---- Agent skills, see skills/*/SKILL.md ----
+
+// The frontmatter at the top of a SKILL.md
+type skillFrontmatter struct {
+	Name        string            `yaml:"name"`
+	Description string            `yaml:"description"`
+	Metadata    map[string]string `yaml:"metadata"`
+}
+
 // ---- Claude on Vertex AI (AI_MODEL=anthropic/<model>), see vertexAnthropicTransport in ai.go ----
 
 type vertexAnthropicTransport struct{}
@@ -6575,6 +6607,39 @@ type openAIStreamChunk struct {
 	Model   string               `json:"model"`
 	Choices []openAIStreamChoice `json:"choices"`
 	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
+}
+
+// The OpenAI chat request the openai client sends, read to build the Anthropic one
+type openAIChatRequest struct {
+	Model               string   `json:"model"`
+	MaxTokens           int      `json:"max_tokens"`
+	MaxCompletionTokens int      `json:"max_completion_tokens"`
+	Temperature         *float32 `json:"temperature"`
+	Messages            []struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"messages"`
+}
+
+// One server-sent event from Anthropic's streaming Messages API
+type anthropicStreamEvent struct {
+	Type    string `json:"type"`
+	Message struct {
+		Usage struct {
+			InputTokens int `json:"input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+	Delta struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
 }
 
 // ---- Text files in one call (agents and MCP), see HandleCreateTextFile in files.go ----
