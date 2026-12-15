@@ -1,6 +1,8 @@
 package shuffle
 
 import (
+	"math"
+	"unicode/utf8"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -7554,6 +7556,25 @@ func allowDeviceWebhookRequest(tokenHash string) bool {
 	return true
 }
 
+// Writes output as a JSON response
+func writeJSON(resp http.ResponseWriter, statusCode int, output interface{}) {
+	marshalled, err := json.Marshal(output)
+	if err != nil {
+		log.Printf("[ERROR] Failed marshalling JSON response: %s", err)
+		writeJSONReason(resp, 500, "Failed building the response")
+		return
+	}
+
+	writeJSONBody(resp, statusCode, marshalled)
+}
+
+// Writes a body that is already JSON, e.g. one passed through from another route
+func writeJSONBody(resp http.ResponseWriter, statusCode int, body []byte) {
+	resp.Header().Set("Content-Type", "application/json")
+	resp.WriteHeader(statusCode)
+	resp.Write(body)
+}
+
 func writeJSONReason(resp http.ResponseWriter, statusCode int, reason string) {
 	resp.Header().Set("Content-Type", "application/json")
 	resp.WriteHeader(statusCode)
@@ -8010,8 +8031,9 @@ func SetNewWorkflow(resp http.ResponseWriter, request *http.Request) {
 		newActions = append(newActions, action)
 	}
 
-	// Initialized without functions = adding a hello world node.
-	if len(newActions) == 0 {
+	// Initialized without functions = adding a hello world node. Not for the workflow builder (agents and
+	// MCP clients): its first add_node becomes the start, so a placeholder would only be left unconnected.
+	if len(newActions) == 0 && request.Header.Get(workflowBuilderHeader) != "true" {
 		//log.Printf("APPENDING NEW APP FOR NEW WORKFLOW")
 
 		// Adds the Testing app if it's a new workflow
@@ -12554,13 +12576,19 @@ func DuplicateWorkflow(resp http.ResponseWriter, request *http.Request) {
 		Name string `json:"name"`
 	}
 
+	// The name comes from the body or the query (MCP and agent callers); both are optional
 	var t WorkflowDupe
-	err = json.NewDecoder(request.Body).Decode(&t)
-	if err != nil {
-		log.Printf("[WARNING] Failed decoding workflow dupe: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(`{"success": false}`))
-		return
+	if body, readErr := ioutil.ReadAll(request.Body); readErr == nil && len(bytes.TrimSpace(body)) > 0 {
+		if err := json.Unmarshal(body, &t); err != nil {
+			log.Printf("[WARNING] Failed decoding workflow dupe: %s", err)
+			resp.WriteHeader(400)
+			resp.Write([]byte(`{"success": false, "reason": "Body should be JSON like {\"name\": \"<new name>\"}"}`))
+			return
+		}
+	}
+
+	if len(strings.TrimSpace(t.Name)) == 0 {
+		t.Name = strings.TrimSpace(request.URL.Query().Get("name"))
 	}
 
 	if len(t.Name) == 0 {
@@ -12575,6 +12603,7 @@ func DuplicateWorkflow(resp http.ResponseWriter, request *http.Request) {
 	workflow.ExecutingOrg = user.ActiveOrg
 	workflow.Created = 0
 	workflow.Edited = 0
+	resetDuplicatedWorkflow(workflow)
 
 	err = SetWorkflow(ctx, *workflow, newId)
 	if err != nil {
@@ -12585,10 +12614,50 @@ func DuplicateWorkflow(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	_ = isOwner
+	DeleteCache(ctx, fmt.Sprintf("%s_workflows", user.ActiveOrg.Id))
 
-	resp.WriteHeader(200)
-	resp.Write([]byte(fmt.Sprintf(`{"success": true, "id": "%s"}`, workflow.ID)))
-	return
+	writeJSON(resp, 200, duplicateWorkflowResponse{Success: true, Id: workflow.ID, Name: workflow.Name})
+}
+
+type duplicateWorkflowResponse struct {
+	Success bool   `json:"success"`
+	Id      string `json:"id"`
+	Name    string `json:"name"`
+}
+
+// A copy must not share the original's triggers: webhooks and schedules are registered by trigger ID,
+// so each trigger gets a new ID (its URL and branches follow) and starts stopped. Suborg links stay
+// with the original.
+func resetDuplicatedWorkflow(workflow *Workflow) {
+	for triggerIndex, trigger := range workflow.Triggers {
+		oldId := trigger.ID
+		newId := uuid.NewV4().String()
+
+		trigger.ID = newId
+		trigger.Status = "uninitialized"
+		workflow.Triggers[triggerIndex] = trigger
+
+		// ReplaceAll with an empty old id would put newId between every character
+		if len(oldId) == 0 {
+			continue
+		}
+
+		for paramIndex, param := range trigger.Parameters {
+			trigger.Parameters[paramIndex].Value = strings.ReplaceAll(param.Value, oldId, newId)
+		}
+
+		for branchIndex, branch := range workflow.Branches {
+			if branch.SourceID == oldId {
+				workflow.Branches[branchIndex].SourceID = newId
+			}
+			if branch.DestinationID == oldId {
+				workflow.Branches[branchIndex].DestinationID = newId
+			}
+		}
+	}
+
+	workflow.ChildWorkflowIds = []string{}
+	workflow.SuborgDistribution = []string{}
 }
 
 func GenerateWorkflowFromParent(ctx context.Context, workflow Workflow, parentOrgId, subOrgId string) (*Workflow, error) {
@@ -20066,7 +20135,7 @@ func sendAgentActionSelfRequest(status string, workflowExecution WorkflowExecuti
 	}
 	actionResult.CompletedAt = timenow
 
-	baseUrl := getBackendBaseUrl()
+	baseUrl := getAgentSelfUrl()
 
 	marshalledResult, err := json.Marshal(actionResult)
 	if err != nil {
@@ -20451,6 +20520,10 @@ func handleAgentDecisionStreamResult(workflowExecution WorkflowExecution, action
 			continue
 		}
 
+		if !shouldStartChainedDecision(curDecision) {
+			continue
+		}
+
 		foundDecisions := []AgentDecision{}
 		parentIndex := curDecision.I - 1
 		for _, subDecision := range mappedResult.Decisions {
@@ -20542,12 +20615,44 @@ func handleAgentDecisionStreamResult(workflowExecution WorkflowExecution, action
 		}
 
 		lockKey := fmt.Sprintf("agent_llm_lock_%s_%s", workflowExecution.ExecutionId, originalAction.ID)
+		// A result can land while the previous turn still holds the lock (a fast in-process tool finishes
+		// before that turn returns). Dropping it leaves the agent waiting forever, so it is parked here and
+		// the lock holder hands it back in once it releases the lock.
+		pendingKey := fmt.Sprintf("agent_llm_pending_%s_%s", workflowExecution.ExecutionId, originalAction.ID)
 		if _, err := GetCache(ctx, lockKey); err == nil {
-			log.Printf("[INFO][%s] LLM re-entry lock held in cache, skipping duplicate call for node %s", workflowExecution.ExecutionId, originalAction.ID)
+			log.Printf("[INFO][%s] LLM re-entry lock held in cache, parking result for node %s until the lock is released", workflowExecution.ExecutionId, originalAction.ID)
+			if marshalledPending, err := json.Marshal(actionResult); err == nil {
+				_ = SetCache(ctx, pendingKey, marshalledPending, 10)
+			}
 			return &workflowExecution, false, nil
 		}
 		_ = SetCache(ctx, lockKey, []byte("1"), 2)
-		defer DeleteCache(ctx, lockKey)
+		defer func() {
+			DeleteCache(ctx, lockKey)
+			pending, err := GetCache(ctx, pendingKey)
+			if err != nil {
+				return
+			}
+			DeleteCache(ctx, pendingKey)
+
+			pendingResult := ActionResult{}
+			pendingBytes, ok := pending.([]uint8)
+			if !ok || json.Unmarshal(pendingBytes, &pendingResult) != nil {
+				return
+			}
+
+			log.Printf("[INFO][%s] Handling result parked while the LLM lock was held (%s)", workflowExecution.ExecutionId, pendingResult.Status)
+			go func() {
+				freshExec, err := GetWorkflowExecution(context.Background(), workflowExecution.ExecutionId)
+				if err != nil || freshExec == nil {
+					log.Printf("[ERROR][%s] Failed loading execution for parked result: %v", workflowExecution.ExecutionId, err)
+					return
+				}
+				if _, _, err := handleAgentDecisionStreamResult(*freshExec, pendingResult); err != nil {
+					log.Printf("[ERROR][%s] Failed handling parked result: %s", workflowExecution.ExecutionId, err)
+				}
+			}()
+		}()
 
 		// If the execution is already FINISHED but a continuation was injected (user asked the agent to do more on top of what it already did), we need to reset the status back to EXECUTING so that HandleAiAgentExecutionStart doesn't exit with "Agent run already finished".
 		if workflowExecution.Status == "FINISHED" || workflowExecution.Status == "SUCCESS" {
@@ -20975,7 +21080,7 @@ func ParsedExecutionResult(ctx context.Context, workflowExecution WorkflowExecut
 										log.Printf("[ERROR][%s] Failed to marshal updated decision for delayed decision update: %s", workflowExecution.ExecutionId, err)
 									}
 
-									baseUrl := getBackendBaseUrl()
+									baseUrl := getAgentSelfUrl()
 
 									url := fmt.Sprintf("%s/api/v1/streams", baseUrl)
 									if debug { 
@@ -27888,6 +27993,8 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 
 					cleanupFailures := false
 					fieldsChanged := false
+					// An approved decision still has to run; it's started below instead of being marked done
+					approvedToRun := false
 
 					lastIndex := -1
 					decisionIndex := -1
@@ -27926,8 +28033,12 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 
 								if value == "true" {
 									unmarshalledDecision.Status = "RUNNING"
+									approvedToRun = true
 
 									decision.RunDetails.Status = "RUNNING"
+									// The 5 minute decision timeout counts from StartedAt, and time spent waiting for the
+									// user's approval is not run time. Without this, approving after 5 minutes fails it instantly.
+									decision.RunDetails.StartedAt = time.Now().UnixMilli()
 									decision.Fields = append(decision.Fields, Valuereplace{
 										Key:   "approve",
 										Value: fmt.Sprintf("Approved to continue at %s", time.Now().Format(time.RFC1123)),
@@ -27961,14 +28072,26 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 										workflowExecution.CompletedAt = 0
 									}
 
+									// The finish being replaced holds the agent's answer; keep it so the chat can still show it after a reload
+									previousAnswer := unmarshalledDecision.Output
+									for _, field := range decision.Fields {
+										if field.Key == "output" && len(field.Value) > 0 {
+											previousAnswer = field.Value
+										}
+									}
+
 									unmarshalledDecision.Status = "RUNNING"
 									unmarshalledDecision.Output = ""
+									// "continue" stays first: readers check Fields[0]
 									decision.Fields = []Valuereplace{
 										Valuereplace{
 											Key:    "continue",
 											Value:  "How do you want to continue?",
 											Answer: value,
 										},
+									}
+									if len(previousAnswer) > 0 {
+										decision.Fields = append(decision.Fields, Valuereplace{Key: "output", Value: previousAnswer})
 									}
 
 									decision.Action = "ask"
@@ -28069,7 +28192,10 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 						fieldsChanged = true
 					}
 
-					if fieldsChanged && decisionIndex >= 0 {
+					if fieldsChanged && decisionIndex >= 0 && approvedToRun {
+						// Keep it RUNNING and out of the decision cache, so RunAgentDecisionAction runs it below
+						unmarshalledDecision.Decisions[decisionIndex] = selectedDecision
+					} else if fieldsChanged && decisionIndex >= 0 {
 						selectedDecision.RunDetails.Status = "FINISHED"
 						selectedDecision.RunDetails.CompletedAt = time.Now().UnixMilli()
 						unmarshalledDecision.Decisions[decisionIndex] = selectedDecision
@@ -28146,6 +28272,13 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 					newExec, _, err := handleAgentDecisionStreamResult(*oldExecution, result)
 					if err != nil {
 						log.Printf("[ERROR][%s] Failed handling agentic decision result: %s", oldExecution.ExecutionId, err)
+					}
+
+					// Approved: run the action now. Its result comes back through the stream like any other decision,
+					// and the agent continues from the real output.
+					if approvedToRun && decisionIndex >= 0 {
+						log.Printf("[INFO][%s] Running approved decision %s (%s / %s)", oldExecution.ExecutionId, selectedDecision.RunDetails.Id, selectedDecision.Tool, selectedDecision.Action)
+						go RunAgentDecisionAction(*oldExecution, unmarshalledDecision, selectedDecision)
 					}
 
 					return *newExec, ExecInfo{}, fmt.Sprintf("Agentic question handled (%s)", oldExecution.ExecutionId), errors.New("User Input: Agentic question action handled successfully!")
@@ -29584,7 +29717,8 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 
 		found = false
 		for _, env := range environments {
-			if env == action.Environment {
+			// "Cloud" and "cloud" are the same env; counting both made len != 1 and the run was never queued
+			if strings.EqualFold(env, action.Environment) {
 				found = true
 				break
 			}
@@ -39152,183 +39286,14 @@ func getOrgAppSummaries(ctx context.Context, user User) ([]AppSummary, error) {
 	return appSummaries, nil
 }
 
-func buildAppActionResponses(matchedApps []WorkflowApp) []AppActionResponse {
-	responses := []AppActionResponse{}
-
-	for _, app := range matchedApps {
-		if len(app.Actions) == 0 {
-			continue
-		}
-
-		appDesc := app.Description
-		if len(appDesc) > 150 {
-			appDesc = appDesc[:150] + "..."
-		}
-
-		appResp := AppActionResponse{
-			AppName:        app.Name,
-			AppDescription: appDesc,
-			AppID:          app.ID,
-			Actions:        []ActionSummary{},
-		}
-
-		for _, action := range app.Actions {
-			if len(action.Name) == 0 {
-				continue
-			}
-
-			params := []ActionParameter{}
-			for _, param := range action.Parameters {
-				if len(param.Name) == 0 {
-					continue
-				}
-
-				params = append(params, ActionParameter{
-					Name:        param.Name,
-					Required:    param.Required,
-					Description: param.Description,
-					Example:     param.Example,
-				})
-			}
-
-			desc := action.Description
-			if len(desc) > 100 {
-				desc = desc[:100] + "..."
-			}
-
-			appResp.Actions = append(appResp.Actions, ActionSummary{
-				Name:        action.Name,
-				Description: desc,
-				Parameters:  params,
-			})
-		}
-
-		if len(appResp.Actions) > 0 {
-			responses = append(responses, appResp)
-		}
-	}
-	
-	return responses
-}
-
-func getOrgAppActionSummaries(ctx context.Context, user User) ([]AppActionResponse, error) {
-	apps, err := GetPrioritizedApps(ctx, user)
-	if err != nil {
-		log.Printf("[WARNING] Failed getting apps for agent: %s", err)
-		return nil, err
-	}
-
-	maxApps := 150
-	if len(apps) > maxApps {
-		apps = apps[:maxApps]
-	}
-
-	return buildAppActionResponses(apps), nil
-}
-
-func GetOrgAppsSummary(resp http.ResponseWriter, request *http.Request) {
-	cors := HandleCors(resp, request)
-	if cors {
-		return
-	}
-
-	ctx := GetContext(request)
-	user, userErr := HandleApiAuthentication(resp, request)
-	if userErr != nil {
-		log.Printf("[WARNING] Api authentication failed in GetOrgAppsSummary: %s", userErr)
-		resp.WriteHeader(401)
-		resp.Write([]byte(`{"success": false}`))
-		return
-	}
-
-	appSummaries, err := getOrgAppSummaries(ctx, user)
-	if err != nil {
-		log.Printf("[WARNING] Failed getting apps for agent: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(`{"success": false}`))
-		return
-	}
-
-	if debug {
-		log.Printf("[DEBUG] Returning %d apps for agent (user: %s, org: %s)", len(appSummaries), user.Username, user.ActiveOrg.Id)
-	}
-
-	// Marshal to JSON
-	responseData, err := json.Marshal(appSummaries)
-	if err != nil {
-		log.Printf("[ERROR] Failed marshalling app summaries: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(`{"success": false}`))
-		return
-	}
-
-	resp.Header().Set("Content-Type", "application/json")
-	resp.WriteHeader(200)
-	resp.Write(responseData)
-}
-
-func GetWorkflowAppActions(resp http.ResponseWriter, request *http.Request) {
-	cors := HandleCors(resp, request)
-	if cors {
-		return
-	}
-
-	ctx := GetContext(request)
-	user, userErr := HandleApiAuthentication(resp, request)
-	if userErr != nil {
-		log.Printf("[WARNING] Api authentication failed in GetWorkflowAppActions: %s", userErr)
-		resp.WriteHeader(401)
-		resp.Write([]byte(`{"success": false}`))
-		return
-	}
-
-	// Parse request body
-	body, err := ioutil.ReadAll(request.Body)
-	if err != nil {
-		log.Printf("[ERROR] Failed reading request body: %s", err)
-		resp.WriteHeader(400)
-		resp.Write([]byte(`{"success": false, "reason": "Invalid request body"}`))
-		return
-	}
-	defer request.Body.Close()
-
-	type ActionRequest struct {
-		AppNames []string `json:"app_names"`
-		AppIDs   []string `json:"app_ids"`
-	}
-
-	var actionReq ActionRequest
-	err = json.Unmarshal(body, &actionReq)
-	if err != nil {
-		log.Printf("[ERROR] Failed unmarshaling action request: %s", err)
-		resp.WriteHeader(400)
-		resp.Write([]byte(`{"success": false, "reason": "Invalid JSON"}`))
-		return
-	}
-
-	// Validate that at least one search method was provided
-	if len(actionReq.AppNames) == 0 && len(actionReq.AppIDs) == 0 {
-		log.Printf("[WARNING] No app_names or app_ids provided")
-		resp.WriteHeader(400)
-		resp.Write([]byte(`{"success": false, "reason": "Provide either app_names or app_ids"}`))
-		return
-	}
-
-	// Get all prioritized apps
-	allApps, err := GetPrioritizedApps(ctx, user)
-	if err != nil {
-		log.Printf("[WARNING] Failed getting apps: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(`{"success": false}`))
-		return
-	}
-
-	// Find matching apps based on provided names or IDs
+// Resolves app names or IDs to apps: the org's apps first, then any app by ID, then a public search by name.
+// Shared by the app action lookup and the action catalog.
+func resolveAgentApps(ctx context.Context, user User, allApps []WorkflowApp, appNames, appIDs []string) []WorkflowApp {
 	matchedApps := []WorkflowApp{}
 
 	// Search by IDs first (more direct)
-	if len(actionReq.AppIDs) > 0 {
-		for _, appID := range actionReq.AppIDs {
+	if len(appIDs) > 0 {
+		for _, appID := range appIDs {
 			foundInOrg := false
 			for _, app := range allApps {
 				if app.ID == appID && len(app.Name) > 0 {
@@ -39362,8 +39327,8 @@ func GetWorkflowAppActions(resp http.ResponseWriter, request *http.Request) {
 	}
 
 	// Search by names (case-insensitive)
-	if len(actionReq.AppNames) > 0 {
-		for _, appName := range actionReq.AppNames {
+	if len(appNames) > 0 {
+		for _, appName := range appNames {
 			lowerName := strings.ToLower(strings.TrimSpace(appName))
 			foundInOrg := false
 			for _, app := range allApps {
@@ -39418,77 +39383,1533 @@ func GetWorkflowAppActions(resp http.ResponseWriter, request *http.Request) {
 		}
 	}
 
-	if len(matchedApps) == 0 {
-		if debug {
-			log.Printf("[DEBUG] No apps found matching criteria for user %s", user.Username)
+	return matchedApps
+}
+
+
+// ---- App action catalog: lets agents search app actions and read one action's real schema ----
+// Entries are derived per app from its stored OpenAPI spec (openapi3) and its generated actions
+// (workflowapp), then cached in memory by app version. Nothing extra is stored.
+
+type CatalogActionParam struct {
+	Name        string   `json:"name"`
+	In          string   `json:"in,omitempty"`
+	Type        string   `json:"type,omitempty"`
+	Required    bool     `json:"required,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Default     string   `json:"default,omitempty"`
+	Example     string   `json:"example,omitempty"`
+	NeedsValue  bool     `json:"needs_value,omitempty"`
+}
+
+type CatalogActionEntry struct {
+	AppID              string               `json:"app_id"`
+	AppName            string               `json:"app"`
+	AppVersion         string               `json:"app_version,omitempty"`
+	Categories         []string             `json:"categories,omitempty"`
+	Action             string               `json:"action"`
+	Label              string               `json:"label,omitempty"`
+	Summary            string               `json:"summary,omitempty"`
+	Method             string               `json:"method,omitempty"`
+	Path               string               `json:"path,omitempty"`
+	Params             []CatalogActionParam `json:"params"`
+	Headers            []CatalogActionParam `json:"headers,omitempty"`
+	BodyExample        string               `json:"body_example,omitempty"`
+	BodyRequiredFields []string             `json:"body_required_fields,omitempty"`
+	Safety             string               `json:"safety"`
+	SafetySource       string               `json:"safety_source"`
+	ApprovalMode       string               `json:"approval_mode"`
+	SearchText         string               `json:"search_text,omitempty"`
+}
+
+// Filled by credentials or by the call layer, never by the agent
+var catalogHiddenParams = map[string]bool{
+	"apikey": true, "api_key": true, "url": true, "access_token": true, "username_basic": true,
+	"password_basic": true, "ssl_verify": true, "to_file": true, "headers": true, "queries": true,
+	"authorization": true,
+}
+
+// Values for spec placeholders like {{NOTION_VERSION}} that would otherwise be sent as-is
+var catalogPlaceholderValues = map[string]string{
+	"NOTION_VERSION": "2026-03-11",
+}
+
+// Reviewed safety, keyed by app:action (both lowercased alphanumerics). Wins over method/name guesses.
+var catalogReviewedSafety = map[string]string{
+	"notion:postsearch":          "read",
+	"notion:postfilteradatabase": "read",
+}
+
+var catalogPlaceholderPattern = regexp.MustCompile(`^\s*(\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}|<[^>]+>|\$\{?([A-Za-z0-9_]+)\}?)\s*$`)
+var catalogGeneratedPattern = regexp.MustCompile(`(?i)generated by shuffler\.io( openapi)?`)
+var catalogSecretPattern = regexp.MustCompile(`(?i)(bearer\s+\S{12,}|secret_[a-z0-9]{12,}|sk-[a-z0-9_-]{12,}|xox[abprs]-\S+|ghp_[a-z0-9]{20,}|ntn_[a-z0-9]{12,})`)
+
+var actionCatalogCache = struct {
+	sync.RWMutex
+	entries map[string][]CatalogActionEntry
+}{entries: map[string][]CatalogActionEntry{}}
+
+func catalogKey(value string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(value) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// The first maxBytes bytes of value, cut back to a character boundary so a multi-byte
+// character (accents, CJK, emoji) is never split into invalid UTF-8.
+func truncateUTF8(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut]
+}
+
+func catalogTruncate(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if len(value) > max {
+		return truncateUTF8(value, max) + "..."
+	}
+	return value
+}
+
+// First sentence of a Shuffle action description, without the trailing endpoint URL line
+func catalogSummary(description, fallback string) string {
+	text := strings.TrimSpace(description)
+	if idx := strings.Index(text, "\n\nhttp"); idx >= 0 {
+		text = text[:idx]
+	} else if strings.HasPrefix(text, "http") {
+		text = ""
+	}
+	text = strings.TrimSpace(strings.SplitN(text, "\n", 2)[0])
+	if idx := strings.Index(text, ". "); idx > 0 {
+		text = text[:idx+1]
+	}
+	if len(text) == 0 {
+		text = strings.TrimSpace(strings.ReplaceAll(fallback, "_", " "))
+	}
+	return catalogTruncate(text, 200)
+}
+
+// Resolves a placeholder example to a known value. needsValue is true when it is a placeholder we can't fill.
+func catalogResolveDefault(example string) (value string, needsValue bool) {
+	example = strings.TrimSpace(example)
+	if len(example) == 0 {
+		return "", false
+	}
+	match := catalogPlaceholderPattern.FindStringSubmatch(example)
+	if match == nil {
+		return example, false
+	}
+	token := match[2]
+	if len(token) == 0 {
+		token = match[3]
+	}
+	if known, ok := catalogPlaceholderValues[strings.ToUpper(token)]; ok {
+		return known, false
+	}
+	return "", true
+}
+
+type catalogSpecParam struct {
+	Name        string      `json:"name"`
+	In          string      `json:"in"`
+	Required    bool        `json:"required"`
+	Description string      `json:"description"`
+	Example     interface{} `json:"example"`
+	Schema      struct {
+		Type string        `json:"type"`
+		Enum []interface{} `json:"enum"`
+	} `json:"schema"`
+}
+
+type catalogSpecOperation struct {
+	Method      string
+	Path        string
+	Summary     string `json:"summary"`
+	OperationId string `json:"operationId"`
+	Parameters  []catalogSpecParam `json:"parameters"`
+	// Set by the spec author: read, write or destructive. Decides the action's safety when present.
+	ShuffleSafety string `json:"x-shuffle-safety"`
+}
+
+func parseCatalogSpec(specBody string) []catalogSpecOperation {
+	spec := struct {
+		Paths map[string]map[string]json.RawMessage `json:"paths"`
+	}{}
+	if err := json.Unmarshal([]byte(specBody), &spec); err != nil {
+		return nil
+	}
+
+	operations := []catalogSpecOperation{}
+	for path, methods := range spec.Paths {
+		for method, raw := range methods {
+			method = strings.ToLower(method)
+			if !ArrayContains([]string{"get", "post", "put", "patch", "delete", "head", "connect"}, method) {
+				continue
+			}
+			operation := catalogSpecOperation{}
+			if json.Unmarshal(raw, &operation) != nil {
+				continue
+			}
+			operation.Method = strings.ToUpper(method)
+			operation.Path = path
+			operations = append(operations, operation)
+		}
+	}
+	return operations
+}
+
+func catalogExampleString(example interface{}) string {
+	switch value := example.(type) {
+	case nil:
+		return ""
+	case string:
+		return value
+	default:
+		marshalled, _ := json.Marshal(value)
+		return string(marshalled)
+	}
+}
+
+// Matches a generated action to its spec operation: codegen names actions "<method> <summary>" and labels them "<summary>"
+func catalogMatchOperation(action WorkflowAppAction, operations []catalogSpecOperation) *catalogSpecOperation {
+	name := catalogKey(action.Name)
+	for i := range operations {
+		operation := &operations[i]
+		method := strings.ToLower(operation.Method)
+		if !strings.HasPrefix(name, method) {
+			continue
+		}
+		if catalogKey(action.Label) == catalogKey(operation.Summary) || name == method+catalogKey(operation.Summary) || name == method+catalogKey(operation.OperationId) {
+			return operation
+		}
+	}
+
+	// Older generated apps name actions by the bare operationId, e.g. Gmail's gmail_users_messages_get
+	for i := range operations {
+		if name == catalogKey(operations[i].OperationId) {
+			return &operations[i]
+		}
+	}
+	return nil
+}
+
+// How safe an action is, for approvals. In order:
+//  1. x-shuffle-safety (read, write or destructive) on the operation in the app's spec
+//  2. catalogReviewedSafety, checked by hand
+//  3. the HTTP method: GET/HEAD read, DELETE destructive, anything else (POST included) write
+//
+// Then the verb can only raise it, never lower it: a removal verb makes it destructive, and a change verb
+// makes a read a write. The verb is read where it sits: the last fixed segment of the path (what is
+// actually called, e.g. /devices/{id}/reboot) and the first word of the action's label (the spec author's
+// "Archive a page"). Only there, since words like block, merge or release are nouns elsewhere.
+var catalogChangeWords = map[string]bool{
+	"create": true, "send": true, "add": true, "update": true, "clear": true, "reset": true, "set": true,
+	"run": true, "execute": true, "start": true, "stop": true, "enable": true, "disable": true, "block": true,
+	"unblock": true, "isolate": true, "unisolate": true, "quarantine": true, "kill": true, "restart": true,
+	"reboot": true, "move": true, "upload": true, "import": true, "assign": true, "close": true, "resolve": true,
+	"merge": true, "approve": true, "reject": true, "cancel": true, "flush": true, "invalidate": true,
+	"rotate": true, "generate": true, "trigger": true, "submit": true, "write": true, "edit": true,
+	"modify": true, "patch": true, "put": true, "insert": true, "suspend": true, "lock": true, "unlock": true,
+	"grant": true, "invite": true, "publish": true, "mark": true, "change": true, "replace": true, "save": true,
+	"release": true, "acknowledge": true, "escalate": true, "contain": true,
+}
+
+var catalogRemoveWords = map[string]bool{
+	"delete": true, "remove": true, "purge": true, "wipe": true, "destroy": true, "erase": true, "archive": true,
+	"trash": true, "terminate": true, "drop": true, "truncate": true, "revoke": true, "uninstall": true,
+}
+
+// Codegen marks a second operation on the same path as <path>_shuffle_replace_<n>; that suffix isn't part of the URL
+var catalogPathSuffixPattern = regexp.MustCompile(`_shuffle_replace_[0-9]+$`)
+
+func catalogWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+}
+
+var catalogVersionSegment = regexp.MustCompile(`^v[0-9]+(\.[0-9]+)*$`)
+
+// Verbs that are also common resource names in paths (/merge_requests, /blocks/{id}, /trash), so a path
+// segment with them says nothing. The label's first word still counts.
+var catalogPathNounWords = map[string]bool{
+	"block": true, "merge": true, "change": true, "release": true, "patch": true, "put": true, "run": true,
+	"set": true, "mark": true, "import": true, "upload": true, "close": true, "contain": true, "lock": true,
+	"resolve": true, "archive": true, "trash": true, "drop": true, "save": true, "trigger": true, "generate": true,
+}
+
+// The words of the path's last fixed segment, skipping {params}, versions and noun-like words: /v1/queue/purge -> purge
+func catalogPathVerbWords(path string) []string {
+	segments := strings.Split(catalogPathSuffixPattern.ReplaceAllString(path, ""), "/")
+	for i := len(segments) - 1; i >= 0; i-- {
+		segment := strings.TrimSpace(segments[i])
+		if len(segment) == 0 || strings.HasPrefix(segment, "{") || catalogVersionSegment.MatchString(strings.ToLower(segment)) {
+			continue
+		}
+		words := []string{}
+		for _, word := range catalogWords(segment) {
+			if !catalogPathNounWords[word] {
+				words = append(words, word)
+			}
+		}
+		return words
+	}
+	return nil
+}
+
+// The first word of the label, or of the name without its method prefix: "Archive a page" -> archive
+func catalogNameVerb(action WorkflowAppAction) string {
+	words := catalogWords(action.Label)
+	if len(words) == 0 {
+		words = catalogWords(action.Name)
+		if len(words) > 1 && ArrayContains([]string{"get", "post", "put", "patch", "delete", "head", "connect"}, words[0]) {
+			words = words[1:]
+		}
+	}
+	for _, word := range words {
+		if word != "a" && word != "an" && word != "the" {
+			return word
+		}
+	}
+	return ""
+}
+
+func catalogSafety(app WorkflowApp, action WorkflowAppAction, operation *catalogSpecOperation) (string, string) {
+	method, path := "", ""
+	if operation != nil {
+		method, path = strings.ToUpper(operation.Method), operation.Path
+		switch marked := strings.ToLower(strings.TrimSpace(operation.ShuffleSafety)); marked {
+		case "read", "write", "destructive":
+			return marked, "spec"
+		}
+	}
+
+	appKey := catalogKey(app.Name)
+	for _, actionKey := range []string{catalogKey(action.Name), catalogKey(action.Label)} {
+		if safety, ok := catalogReviewedSafety[appKey+":"+actionKey]; ok {
+			return safety, "reviewed"
+		}
+	}
+
+	safety, source := "write", "http_method"
+	switch method {
+	case "GET", "HEAD":
+		safety = "read"
+	case "DELETE":
+		return "destructive", "http_method"
+	case "":
+		// No matching operation in the spec: nothing says it's a read
+		source = "unknown_method"
+	}
+
+	pathWords, nameVerb := catalogPathVerbWords(path), catalogNameVerb(action)
+	has := func(set map[string]bool) string {
+		for _, word := range pathWords {
+			if set[word] {
+				return "path"
+			}
+		}
+		if set[nameVerb] {
+			return "name"
+		}
+		return ""
+	}
+
+	if found := has(catalogRemoveWords); len(found) > 0 {
+		return "destructive", found
+	}
+	if found := has(catalogChangeWords); safety == "read" && len(found) > 0 {
+		return "write", found
+	}
+	return safety, source
+}
+
+func catalogApprovalMode(safety string) string {
+	switch safety {
+	case "read":
+		return "allow"
+	case "destructive":
+		return "always_confirm"
+	}
+	return "confirm"
+}
+
+// Builds every action entry for one app. specBody is the app's stored OpenAPI spec, empty for non-OpenAPI apps.
+func buildAppActionCatalog(app WorkflowApp, specBody string) []CatalogActionEntry {
+	operations := parseCatalogSpec(specBody)
+	entries := []CatalogActionEntry{}
+	for _, action := range app.Actions {
+		if len(action.Name) == 0 || action.NodeType == "trigger" {
+			continue
 		}
 
-		resp.WriteHeader(404)
-		resp.Write([]byte(`{"success": false, "reason": "No matching apps found"}`))
-		return
-	}
-
-	// Build response with actions for each matched app
-	responses := buildAppActionResponses(matchedApps)
-
-	if len(responses) == 0 {
-		if debug {
-			log.Printf("[DEBUG] No actions found for matched apps")
+		entry := CatalogActionEntry{
+			AppID:              app.ID,
+			AppName:            app.Name,
+			AppVersion:         app.AppVersion,
+			Categories:         append(append([]string{}, app.Categories...), action.CategoryLabel...),
+			Action:             action.Name,
+			Label:              action.Label,
+			Summary:            catalogSummary(action.Description, action.Label),
+			Params:             []CatalogActionParam{},
+			BodyRequiredFields: action.RequiredBodyFields,
 		}
-		resp.WriteHeader(404)
-		resp.Write([]byte(`{"success": false, "reason": "No actions found in matched apps"}`))
-		return
-	}
 
-	// Tell the agent which apps the user still has to authenticate, and where.
-	// Activation isn't needed here: adding a node with a public app activates it.
-	orgApps := map[string]bool{}
-	for _, app := range allApps {
-		orgApps[app.ID] = true
-	}
-
-	matchedById := map[string]WorkflowApp{}
-	for _, app := range matchedApps {
-		matchedById[app.ID] = app
-	}
-
-	orgAuths, authErr := GetAllWorkflowAppAuth(ctx, user.ActiveOrg.Id)
-	if authErr != nil {
-		log.Printf("[WARNING] Failed loading org auths in GetWorkflowAppActions: %s", authErr)
-	}
-
-	for i := range responses {
-		app := matchedById[responses[i].AppID]
-		responses[i].Activated = orgApps[app.ID]
-		responses[i].AuthenticationRequired = app.Authentication.Required
-
-		for _, auth := range orgAuths {
-			if auth.App.ID == app.ID || strings.EqualFold(auth.App.Name, app.Name) {
-				responses[i].Authenticated = true
-				break
+		specParams := map[string]catalogSpecParam{}
+		operation := catalogMatchOperation(action, operations)
+		if operation != nil {
+			entry.Method = operation.Method
+			entry.Path = operation.Path
+			for _, param := range operation.Parameters {
+				if strings.EqualFold(param.In, "header") {
+					if catalogKey(param.Name) == "authorization" {
+						continue
+					}
+					example := catalogExampleString(param.Example)
+					value, needsValue := catalogResolveDefault(example)
+					if catalogSecretPattern.MatchString(value) {
+						value = ""
+					}
+					description := catalogTruncate(param.Description, 160)
+					if strings.Contains(strings.ToLower(description), "generated by shuffler.io") {
+						description = ""
+					}
+					entry.Headers = append(entry.Headers, CatalogActionParam{
+						Name:        param.Name,
+						In:          "header",
+						Required:    param.Required || len(value) > 0 || needsValue,
+						Description: description,
+						Default:     value,
+						NeedsValue:  needsValue,
+					})
+					continue
+				}
+				specParams[catalogKey(param.Name)] = param
 			}
 		}
 
-		if responses[i].AuthenticationRequired && !responses[i].Authenticated && authErr == nil {
-			responses[i].SetupUrl = fmt.Sprintf("/apps/%s", app.ID)
+		for _, param := range action.Parameters {
+			if catalogHiddenParams[strings.ToLower(param.Name)] {
+				continue
+			}
+
+			entryParam := CatalogActionParam{
+				Name:        param.Name,
+				In:          "param",
+				Type:        param.Schema.Type,
+				Required:    param.Required,
+				Description: catalogTruncate(param.Description, 160),
+				Enum:        param.Options,
+			}
+			if specParam, ok := specParams[catalogKey(param.Name)]; ok {
+				entryParam.In = specParam.In
+				if len(specParam.Schema.Type) > 0 {
+					entryParam.Type = specParam.Schema.Type
+				}
+				for _, value := range specParam.Schema.Enum {
+					entryParam.Enum = append(entryParam.Enum, catalogExampleString(value))
+				}
+				if len(entryParam.Description) == 0 || strings.HasPrefix(entryParam.Description, "Generated by") {
+					entryParam.Description = catalogTruncate(specParam.Description, 160)
+				}
+			}
+			if strings.HasPrefix(entryParam.Description, "Generated by") {
+				entryParam.Description = ""
+			}
+
+			example := param.Example
+			if len(example) == 0 {
+				example = param.Value
+			}
+			if catalogSecretPattern.MatchString(example) {
+				example = ""
+			}
+			if strings.ToLower(param.Name) == "body" {
+				entryParam.In = "body"
+				entry.BodyExample = catalogTruncate(example, 800)
+			} else if value, needsValue := catalogResolveDefault(example); needsValue {
+				entryParam.NeedsValue = true
+			} else {
+				entryParam.Example = catalogTruncate(value, 160)
+			}
+
+			entry.Params = append(entry.Params, entryParam)
+		}
+
+		entry.Safety, entry.SafetySource = catalogSafety(app, action, operation)
+		entry.ApprovalMode = catalogApprovalMode(entry.Safety)
+
+		searchParts := []string{action.Name, action.Label, entry.Summary, entry.Path, app.Name, strings.Join(entry.Categories, " ")}
+		for _, param := range entry.Params {
+			searchParts = append(searchParts, param.Name)
+		}
+		entry.SearchText = strings.Join(catalogTokens(strings.Join(searchParts, " ")), " ")
+
+		entries = append(entries, entry)
+	}
+
+	return entries
+}
+
+// Cached per app version. Reading the spec only happens on a cache miss.
+func getAppActionCatalog(ctx context.Context, app WorkflowApp) []CatalogActionEntry {
+	cacheKey := fmt.Sprintf("%s:%s:%d", app.ID, app.AppVersion, app.Edited)
+	actionCatalogCache.RLock()
+	cached, ok := actionCatalogCache.entries[cacheKey]
+	actionCatalogCache.RUnlock()
+	if ok {
+		return cached
+	}
+
+	specBody := ""
+	if app.Generated {
+		if spec, err := GetOpenApiDatastore(ctx, app.ID); err == nil {
+			specBody = spec.Body
 		}
 	}
 
-	if debug {
-		log.Printf("[DEBUG] Returning %d apps with actions for user %s", len(responses), user.Username)
+	entries := buildAppActionCatalog(app, specBody)
+	actionCatalogCache.Lock()
+	// The whole cache is reset past 2000 apps. Use an LRU instead if that happens often.
+	if len(actionCatalogCache.entries) > 2000 {
+		actionCatalogCache.entries = map[string][]CatalogActionEntry{}
+	}
+	actionCatalogCache.entries[cacheKey] = entries
+	actionCatalogCache.Unlock()
+	return entries
+}
+
+func findCatalogEntry(entries []CatalogActionEntry, action string) *CatalogActionEntry {
+	key := catalogKey(action)
+	for i := range entries {
+		if catalogKey(entries[i].Action) == key || catalogKey(entries[i].Label) == key {
+			return &entries[i]
+		}
+	}
+	return nil
+}
+
+// The "headers" parameter value for a call or a workflow node: spec headers with resolved defaults
+func catalogHeadersValue(entry *CatalogActionEntry) string {
+	lines := []string{}
+	for _, header := range entry.Headers {
+		if len(header.Default) > 0 {
+			lines = append(lines, fmt.Sprintf("%s=%s", header.Name, header.Default))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Final "headers" value for a call. The generated app's header parser lets later lines win, so the order is:
+// the stored default, the spec's resolved defaults, the agent's headers text, then headers the agent set by name.
+func composeCatalogHeaders(entry *CatalogActionEntry, storedValue, agentText string, agentNamed map[string]string) string {
+	lines := []string{}
+	for _, part := range []string{storedValue, catalogHeadersValue(entry), agentText} {
+		if trimmed := strings.TrimSpace(part); len(trimmed) > 0 {
+			lines = append(lines, trimmed)
+		}
+	}
+	names := []string{}
+	for name := range agentNamed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		lines = append(lines, fmt.Sprintf("%s=%s", name, agentNamed[name]))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---- Catalog search ----
+
+var catalogStopwords = map[string]bool{
+	"a": true, "an": true, "the": true, "to": true, "from": true, "of": true, "for": true, "in": true, "on": true,
+	"my": true, "with": true, "and": true, "or": true, "all": true, "into": true, "by": true, "at": true, "it": true,
+	"is": true, "be": true, "this": true, "that": true, "me": true, "our": true, "i": true, "want": true, "using": true,
+}
+
+var catalogSynonyms = map[string][]string{
+	"fetch": {"get", "list", "read"}, "read": {"get", "list"}, "find": {"search", "list", "get", "query"},
+	"show": {"get", "list"}, "email": {"message", "mail", "gmail"}, "mail": {"message", "email"},
+	"ticket": {"issue", "case", "incident"}, "issue": {"ticket"}, "row": {"value", "values", "append"},
+	"spreadsheet": {"sheet", "sheets"}, "sheet": {"spreadsheet", "values"}, "page": {"pages", "block"},
+	"add": {"create", "append", "insert", "post"}, "create": {"add", "post", "new"}, "remove": {"delete"},
+	"delete": {"remove"}, "update": {"edit", "patch", "modify"}, "send": {"post", "create"},
+	"channel": {"conversation", "conversations"}, "user": {"member", "users"}, "search": {"query", "find", "filter", "list"},
+	"query": {"search", "filter"}, "list": {"get", "search"}, "alert": {"alerts", "incident"},
+}
+
+var catalogReadVerbs = map[string]bool{
+	"get": true, "list": true, "read": true, "fetch": true, "find": true, "search": true,
+	"show": true, "lookup": true, "query": true, "retrieve": true, "view": true, "check": true,
+}
+
+var catalogWriteVerbs = map[string]bool{
+	"send": true, "create": true, "add": true, "append": true, "update": true, "post": true, "write": true, "delete": true,
+	"remove": true, "insert": true, "set": true, "upload": true, "share": true, "invite": true, "edit": true,
+}
+
+func catalogStem(word string) string {
+	if len(word) > 4 && strings.HasSuffix(word, "ies") {
+		return word[:len(word)-3] + "y"
+	}
+	if len(word) > 4 && strings.HasSuffix(word, "es") && (strings.HasSuffix(word, "sses") || strings.HasSuffix(word, "ches") || strings.HasSuffix(word, "shes") || strings.HasSuffix(word, "xes")) {
+		return word[:len(word)-2]
+	}
+	if len(word) > 3 && strings.HasSuffix(word, "s") && !strings.HasSuffix(word, "ss") {
+		return word[:len(word)-1]
+	}
+	return word
+}
+
+// Lowercases, splits on anything that isn't a letter or digit (and on camelCase), and stems
+func catalogTokens(text string) []string {
+	var b strings.Builder
+	runes := []rune(text)
+	for i, r := range runes {
+		if i > 0 && r >= 'A' && r <= 'Z' && runes[i-1] >= 'a' && runes[i-1] <= 'z' {
+			b.WriteRune(' ')
+		}
+		b.WriteRune(r)
+	}
+	tokens := []string{}
+	for _, field := range strings.FieldsFunc(strings.ToLower(b.String()), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		tokens = append(tokens, catalogStem(field))
+	}
+	return tokens
+}
+
+type CatalogSearchHit struct {
+	AppID    string   `json:"app_id"`
+	AppName  string   `json:"app"`
+	Action   string   `json:"action"`
+	Summary  string   `json:"summary"`
+	Safety   string   `json:"safety"`
+	Required []string `json:"required,omitempty"`
+	Ready    bool     `json:"ready"`
+	Score    float64  `json:"score,omitempty"`
+	entry    *CatalogActionEntry
+}
+
+// Ranks entries for a query: BM25 over weighted fields, entries matching every query term first (harp's
+// AND-then-OR tiers), rare terms outweighing common ones, plus boosts for the org's own apps, app name, intent
+// and readiness. Without a query every entry is kept in order, so app-only searches list the whole app.
+func rankCatalogEntries(entries []CatalogActionEntry, query string, ready, orgApps map[string]bool, limit int) []CatalogSearchHit {
+	type doc struct {
+		entry  *CatalogActionEntry
+		tf     map[string]float64
+		length float64
 	}
 
-	responseData, err := json.Marshal(responses)
+	fieldWeights := func(entry *CatalogActionEntry) map[string]float64 {
+		weights := map[string]float64{}
+		add := func(text string, weight float64) {
+			for _, token := range catalogTokens(text) {
+				weights[token] += weight
+			}
+		}
+		// The HTTP method prefix of generated names (post_search) is noise once the method is known
+		name := entry.Action
+		if len(entry.Method) > 0 && strings.HasPrefix(strings.ToLower(name), strings.ToLower(entry.Method)+"_") {
+			name = name[len(entry.Method)+1:]
+		}
+		add(name+" "+entry.Label, 3)
+		add(entry.Summary, 2)
+		add(entry.Path, 1.5)
+		add(entry.AppName+" "+strings.Join(entry.Categories, " "), 1.5)
+		for _, param := range entry.Params {
+			add(param.Name, 1)
+		}
+		return weights
+	}
+
+	docs := []doc{}
+	totalLength := 0.0
+	appTokens := map[string]map[string]bool{}
+	for i := range entries {
+		tf := fieldWeights(&entries[i])
+		length := 0.0
+		for _, weight := range tf {
+			length += weight
+		}
+		docs = append(docs, doc{entry: &entries[i], tf: tf, length: length})
+		totalLength += length
+		if _, ok := appTokens[entries[i].AppID]; !ok {
+			appTokens[entries[i].AppID] = map[string]bool{}
+			for _, token := range catalogTokens(entries[i].AppName) {
+				appTokens[entries[i].AppID][token] = true
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return []CatalogSearchHit{}
+	}
+	averageLength := totalLength / float64(len(docs))
+
+	queryTerms := []string{}
+	for _, token := range catalogTokens(query) {
+		if !catalogStopwords[token] && !ArrayContains(queryTerms, token) {
+			queryTerms = append(queryTerms, token)
+		}
+	}
+
+	wantsRead, wantsWrite := false, false
+	for _, term := range queryTerms {
+		wantsRead = wantsRead || catalogReadVerbs[term]
+		wantsWrite = wantsWrite || catalogWriteVerbs[term]
+	}
+
+	frequencies := map[string]int{}
+	documentFrequency := func(term string) int {
+		if count, ok := frequencies[term]; ok {
+			return count
+		}
+		count := 0
+		for _, d := range docs {
+			if d.tf[term] > 0 {
+				count++
+			}
+		}
+		frequencies[term] = count
+		return count
+	}
+
+	const k1, b = 1.2, 0.75
+	type scored struct {
+		doc     doc
+		matched int
+		score   float64
+	}
+	results := []scored{}
+	for _, d := range docs {
+		matched := 0
+		score := 0.0
+		for _, term := range queryTerms {
+			if appTokens[d.entry.AppID][term] {
+				matched++
+				score += 1.5
+				continue
+			}
+
+			alternatives := append([]string{term}, catalogSynonyms[term]...)
+			best := 0.0
+			for altIndex, alternative := range alternatives {
+				alternative = catalogStem(alternative)
+				tf := d.tf[alternative]
+				if tf == 0 {
+					continue
+				}
+				n := float64(documentFrequency(alternative))
+				idf := math.Log(1 + (float64(len(docs))-n+0.5)/(n+0.5))
+				termScore := idf * (tf * (k1 + 1)) / (tf + k1*(1-b+b*d.length/averageLength))
+				if altIndex > 0 {
+					termScore *= 0.6
+				}
+				if termScore > best {
+					best = termScore
+				}
+			}
+			if best > 0 {
+				matched++
+				score += best
+			}
+		}
+
+		if len(queryTerms) > 0 && matched == 0 {
+			continue
+		}
+		if wantsRead && !wantsWrite && d.entry.Safety == "read" {
+			score *= 1.2
+		} else if wantsWrite && d.entry.Safety != "read" {
+			score *= 1.2
+		}
+		if ready[d.entry.AppID] {
+			score *= 1.1
+		}
+		if orgApps[d.entry.AppID] {
+			score *= 1.5
+		}
+		if catalogKey(d.entry.Action) == "customaction" {
+			score *= 0.5
+		}
+		if catalogKey(d.entry.Action) == catalogKey(query) {
+			score += 100
+		}
+		results = append(results, scored{doc: d, matched: matched, score: score})
+	}
+
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].matched != results[j].matched {
+			return results[i].matched > results[j].matched
+		}
+		return results[i].score > results[j].score
+	})
+
+	defaultLimit, maxLimit := 8, 10
+	if len(queryTerms) == 0 {
+		defaultLimit, maxLimit = 100, 100
+	}
+	if limit <= 0 {
+		limit = defaultLimit
+	} else if limit > maxLimit {
+		limit = maxLimit
+	}
+	hits := []CatalogSearchHit{}
+	for _, result := range results {
+		if len(hits) >= limit {
+			break
+		}
+		entry := result.doc.entry
+		required := []string{}
+		for _, param := range entry.Params {
+			if param.Required {
+				required = append(required, param.Name)
+			}
+		}
+		hits = append(hits, CatalogSearchHit{
+			AppID:    entry.AppID,
+			AppName:  entry.AppName,
+			Action:   entry.Action,
+			Summary:  entry.Summary,
+			Safety:   entry.Safety,
+			Required: required,
+			Ready:    ready[entry.AppID],
+			Score:    math.Round(result.score*100) / 100,
+			entry:    entry,
+		})
+	}
+	return hits
+}
+
+type CatalogHitApp struct {
+	AppName     string `json:"app"`
+	AppID       string `json:"app_id"`
+	Description string `json:"description,omitempty"`
+	Ready       bool   `json:"ready"`
+	ConnectURL  string `json:"connect_url,omitempty"`
+	OrgApp      bool   `json:"org_app,omitempty"`
+	Skill       string `json:"skill,omitempty"` // read it (get_skill_resource) before using the app
+}
+
+// One app's row in search results: what it does, whether it can be called now, and its skill
+func catalogAppRow(app WorkflowApp, ready, orgApp bool) CatalogHitApp {
+	description := catalogGeneratedPattern.ReplaceAllString(app.Description, "")
+	row := CatalogHitApp{
+		AppName:     app.Name,
+		AppID:       app.ID,
+		Description: catalogSummary(description, ""),
+		Ready:       ready,
+		OrgApp:      orgApp,
+		Skill:       agentSkillForApp(app.Name),
+	}
+	if !ready {
+		row.ConnectURL = fmt.Sprintf("/apps/%s", app.ID)
+	}
+	return row
+}
+
+// One row per app in the hits, in hit order, so each app's description is sent once instead of per action
+func catalogHitApps(hits []CatalogSearchHit, apps []WorkflowApp, orgApps map[string]bool) []CatalogHitApp {
+	appsById := map[string]WorkflowApp{}
+	for _, app := range apps {
+		appsById[app.ID] = app
+	}
+
+	rows := []CatalogHitApp{}
+	seen := map[string]bool{}
+	for _, hit := range hits {
+		if seen[hit.AppID] {
+			continue
+		}
+		seen[hit.AppID] = true
+
+		app, found := appsById[hit.AppID]
+		if !found {
+			app = WorkflowApp{ID: hit.AppID, Name: hit.AppName}
+		}
+		rows = append(rows, catalogAppRow(app, hit.Ready, orgApps[hit.AppID]))
+	}
+	return rows
+}
+
+// Apps the builder can't put in a workflow: the platform's own (they run in-process, not as app runs)
+func isCatalogInternalApp(app WorkflowApp) bool {
+	_, internal := internalAgentApps[app.ID]
+	return internal || app.ID == appManagementAppId || len(app.Actions) == 0
+}
+
+// Per org: whether each app can be called now (authenticated, or needs no auth)
+func getCatalogReadiness(ctx context.Context, orgId string, apps []WorkflowApp) map[string]bool {
+	orgAuths, err := GetAllWorkflowAppAuth(ctx, orgId)
 	if err != nil {
-		log.Printf("[ERROR] Failed marshalling action responses: %s", err)
-		resp.WriteHeader(500)
-		resp.Write([]byte(`{"success": false}`))
+		log.Printf("[WARNING] Catalog: failed loading auths for org %s: %s", orgId, err)
+	}
+
+	ready := map[string]bool{}
+	for _, app := range apps {
+		// Shuffle's own apps declare auth, but the backend fills it in, so the org never saves any
+		_, internal := internalAgentApps[app.ID]
+		ready[app.ID] = internal || !app.Authentication.Required
+		for _, auth := range orgAuths {
+			if auth.App.ID == app.ID || strings.EqualFold(auth.App.Name, app.Name) {
+				ready[app.ID] = true
+				break
+			}
+		}
+	}
+	return ready
+}
+
+// The apps a search or get_action can see. includeInternal adds the platform's own apps (shuffle_apps,
+// the workflow builder) for MCP clients; the builder agent already has those as its own tools.
+func getCatalogApps(ctx context.Context, user User, includeInternal bool) []WorkflowApp {
+	allApps, err := GetPrioritizedApps(ctx, user)
+	if err != nil {
+		log.Printf("[WARNING] Catalog: failed getting apps for %s: %s", user.Username, err)
+	}
+
+	if includeInternal {
+		for appId := range internalAgentApps {
+			app, err := GetApp(ctx, appId, user, false)
+			if err != nil || app == nil || len(app.ID) == 0 {
+				continue
+			}
+
+			// On-prem the org can hold its own (older) copy; replace it so search sees the app once, current
+			replaced := false
+			for i := range allApps {
+				if allApps[i].ID == app.ID {
+					allApps[i] = *app
+					replaced = true
+				}
+			}
+			if !replaced {
+				allApps = append(allApps, *app)
+			}
+		}
+	}
+	return allApps
+}
+
+// Apps the org uses itself: activated in it, or its own. Ranked above public apps.
+func getCatalogOrgApps(ctx context.Context, user User, apps []WorkflowApp) map[string]bool {
+	activeApps := []string{}
+	if org, err := GetOrg(ctx, user.ActiveOrg.Id); err == nil && org != nil {
+		activeApps = org.ActiveApps
+	}
+
+	orgApps := map[string]bool{}
+	for _, app := range apps {
+		_, internal := internalAgentApps[app.ID]
+		if internal || app.ReferenceOrg == user.ActiveOrg.Id || ArrayContains(activeApps, app.ID) {
+			orgApps[app.ID] = true
+		}
+	}
+	return orgApps
+}
+
+// Candidate apps for a search: one named app, or the org's apps plus the best public match for the query.
+// Org apps go first and the public match right after them, so the cap only ever drops the generic defaults.
+func getCatalogCandidateApps(ctx context.Context, user User, query, appFilter string, includeInternal bool) ([]WorkflowApp, map[string]bool) {
+	allApps := getCatalogApps(ctx, user, includeInternal)
+
+	candidates := []WorkflowApp{}
+	if len(strings.TrimSpace(appFilter)) > 0 {
+		candidates = resolveAgentApps(ctx, user, allApps, []string{appFilter}, []string{appFilter})
+	} else {
+		publicMatch := []WorkflowApp{}
+		if len(strings.TrimSpace(query)) > 0 {
+			if algoliaApp, err := HandleAlgoliaAppSearch(ctx, query); err == nil && len(algoliaApp.ObjectID) > 0 {
+				publicMatch = resolveAgentApps(ctx, user, allApps, nil, []string{algoliaApp.ObjectID})
+			}
+		}
+
+		orgApps := getCatalogOrgApps(ctx, user, allApps)
+		others := []WorkflowApp{}
+		for _, app := range allApps {
+			if orgApps[app.ID] {
+				candidates = append(candidates, app)
+			} else {
+				others = append(others, app)
+			}
+		}
+		candidates = append(append(candidates, publicMatch...), others...)
+	}
+
+	seen := map[string]bool{}
+	apps := []WorkflowApp{}
+	for _, app := range candidates {
+		if seen[app.ID] || len(app.ID) == 0 {
+			continue
+		}
+
+		// Shuffle's own apps are only searchable when asked for, and only when they have actions
+		_, internal := internalAgentApps[app.ID]
+		searchableInternal := includeInternal && internal && len(app.Actions) > 0
+		if isCatalogInternalApp(app) && !searchableInternal {
+			continue
+		}
+		seen[app.ID] = true
+		apps = append(apps, app)
+		// At most 50 apps are loaded per search. Rank apps by the query first if orgs need more.
+		if len(apps) >= 50 {
+			break
+		}
+	}
+	return apps, getCatalogOrgApps(ctx, user, apps)
+}
+
+// The apps overview: a search with no query and no app
+type appSearchOverviewResponse struct {
+	Success bool            `json:"success"`
+	Apps    []CatalogHitApp `json:"apps"`
+	Next    string          `json:"next"`
+}
+
+type appSearchResponse struct {
+	Success      bool               `json:"success"`
+	Query        string             `json:"query"`
+	Results      []CatalogSearchHit `json:"results"`
+	Apps         []CatalogHitApp    `json:"apps"`
+	AppsSearched int                `json:"apps_searched"`
+	Next         string             `json:"next"`
+}
+
+// GET /api/v1/apps/actions/search?query=&app=&limit=&include_internal=&debug= (no query and no app: the apps overview)
+func HandleSearchAppActions(resp http.ResponseWriter, request *http.Request) {
+	cors := HandleCors(resp, request)
+	if cors {
 		return
 	}
 
-	resp.Header().Set("Content-Type", "application/json")
-	resp.WriteHeader(200)
-	resp.Write(responseData)
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	ctx := GetContext(request)
+	params := request.URL.Query()
+	query := strings.TrimSpace(params.Get("query"))
+	appFilter := strings.TrimSpace(params.Get("app"))
+	// Agents must find Shuffle's own apps (workflow builder, incidents, ...); pass include_internal=false to leave them out
+	includeInternal := params.Get("include_internal") != "false"
+	limit, _ := strconv.Atoi(params.Get("limit"))
+
+	apps, orgApps := getCatalogCandidateApps(ctx, user, query, appFilter, includeInternal)
+	if len(apps) == 0 {
+		writeJSONReason(resp, 404, fmt.Sprintf("No app found for '%s'. Try another app name or describe the action instead.", catalogTruncate(appFilter+" "+query, 100)))
+		return
+	}
+
+	ready := getCatalogReadiness(ctx, user.ActiveOrg.Id, apps)
+
+	// No query and no app: what the user can work with, one row per app, their own apps first
+	if len(query) == 0 && len(appFilter) == 0 {
+		rows := []CatalogHitApp{}
+		for _, app := range apps {
+			rows = append(rows, catalogAppRow(app, ready[app.ID], orgApps[app.ID]))
+		}
+
+		writeJSON(resp, 200, appSearchOverviewResponse{
+			Success: true,
+			Apps:    rows,
+			Next:    "These are the apps you can use, the org's own (org_app) first. Search with a query for what you want to do, or with app to list that app's actions. Apps with a skill have a playbook: read it with get_skill_resource (name, no path) before using them.",
+		})
+		return
+	}
+
+	entries := []CatalogActionEntry{}
+	for _, app := range apps {
+		entries = append(entries, getAppActionCatalog(ctx, app)...)
+	}
+	hits := rankCatalogEntries(entries, query, ready, orgApps, limit)
+
+	if params.Get("debug") != "true" {
+		for i := range hits {
+			hits[i].Score = 0
+		}
+	}
+
+	responseBody := appSearchResponse{
+		Success:      true,
+		Query:        query,
+		Results:      hits,
+		Apps:         catalogHitApps(hits, apps, orgApps),
+		AppsSearched: len(apps),
+		Next:         "Pick by the app and action descriptions, then call get_action with the app and action you will use, before calling it or adding it as a node. If its app has a skill, read that skill first with get_skill_resource (name, no path).",
+	}
+	if len(hits) == 0 {
+		responseBody.Next = "Nothing matched. Rephrase the query with the app's own words (e.g. 'list messages' instead of 'fetch emails'), or pass app to search one app."
+	}
+
+	writeJSON(resp, 200, responseBody)
+}
+
+type agentSkillResourceResponse struct {
+	Success bool   `json:"success"`
+	Skill   string `json:"skill"`
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	// Only when the skill itself (SKILL.md) is read. A pointer so a skill without files still sends "references": null
+	References *[]string `json:"references,omitempty"`
+	Next       string    `json:"next"`
+}
+
+// GET /api/v1/agent/skills/{name}/resources[?path=references/<file>.md]: the skill itself, or one file it ships
+// Serves one file an agent skill ships, so the agent loads detail only when it needs it
+func HandleGetAgentSkillResource(resp http.ResponseWriter, request *http.Request) {
+	cors := HandleCors(resp, request)
+	if cors {
+		return
+	}
+
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	location := strings.Split(strings.Split(request.URL.Path, "?")[0], "/")
+	if len(location) < 7 || location[4] != "skills" || location[6] != "resources" {
+		writeJSONReason(resp, 400, "Use /api/v1/agent/skills/{name}/resources (the skill) or ?path=references/<file>.md (one of its files)")
+		return
+	}
+
+	name, _ := neturl.PathUnescape(location[5])
+	resourcePath := request.URL.Query().Get("path")
+	content, err := readAgentSkillResource(name, resourcePath)
+	if err != nil {
+		writeJSONReason(resp, 404, err.Error())
+		return
+	}
+
+	output := agentSkillResourceResponse{
+		Success: true,
+		Skill:   name,
+		Path:    resourcePath,
+		Content: content,
+		Next:    "Follow this together with your instructions. Don't load the same file again in this session.",
+	}
+	if len(strings.TrimSpace(resourcePath)) == 0 || strings.EqualFold(strings.TrimSpace(resourcePath), "SKILL.md") {
+		skill := loadAgentSkills()[strings.ToLower(strings.TrimSpace(name))]
+		output.Path = "SKILL.md"
+		output.References = &skill.Resources
+		output.Next = "Follow these instructions while you work. Load a file from references with this action (path) only when the instructions say to. Don't load the same file again in this session."
+	}
+
+	writeJSON(resp, 200, output)
+}
+
+type agentSkillSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Apps        []string `json:"apps"`
+	References  []string `json:"references"`
+}
+
+type agentSkillListResponse struct {
+	Success bool                `json:"success"`
+	Skills  []agentSkillSummary `json:"skills"`
+	Next    string              `json:"next"`
+}
+
+// GET /api/v1/agent/skills: every skill (playbook) with what it's for and the apps it covers
+func HandleListAgentSkills(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	skills := []agentSkillSummary{}
+	for _, skill := range loadAgentSkills() {
+		skills = append(skills, agentSkillSummary{
+			Name:        skill.Name,
+			Description: skill.Description,
+			Apps:        skill.Apps,
+			References:  skill.Resources,
+		})
+	}
+	sort.Slice(skills, func(i, j int) bool { return skills[i].Name < skills[j].Name })
+
+	writeJSON(resp, 200, agentSkillListResponse{
+		Success: true,
+		Skills:  skills,
+		Next:    "Read a skill with get_skill_resource (name, no path) before working in its area or with its apps.",
+	})
+}
+
+type appActionNotFoundResponse struct {
+	Success bool     `json:"success"`
+	Reason  string   `json:"reason"`
+	Closest []string `json:"closest"`
+}
+
+type appActionResponse struct {
+	Success      bool               `json:"success"`
+	Entry        CatalogActionEntry `json:"entry"`
+	Ready        bool               `json:"ready"`
+	ConnectURL   string             `json:"connect_url,omitempty"`
+	HeadersValue string             `json:"headers_value,omitempty"`
+	HeadersNote  string             `json:"headers_note,omitempty"`
+}
+
+// GET /api/v1/apps/{app}/actions/{action}: one action's full entry. app is an ID or a name.
+func HandleGetAppAction(resp http.ResponseWriter, request *http.Request) {
+	cors := HandleCors(resp, request)
+	if cors {
+		return
+	}
+
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	location := strings.Split(strings.Split(request.URL.Path, "?")[0], "/")
+	if len(location) < 7 || location[5] != "actions" {
+		writeJSONReason(resp, 400, "Use /api/v1/apps/{app}/actions/{action}")
+		return
+	}
+	appRef, _ := neturl.PathUnescape(location[4])
+	actionName, _ := neturl.PathUnescape(location[6])
+
+	ctx := GetContext(request)
+	allApps := getCatalogApps(ctx, user, request.URL.Query().Get("include_internal") != "false")
+	apps := resolveAgentApps(ctx, user, allApps, []string{appRef}, []string{appRef})
+	if len(apps) == 0 {
+		writeJSONReason(resp, 404, fmt.Sprintf("App '%s' not found. Use search_actions to find it.", catalogTruncate(appRef, 80)))
+		return
+	}
+
+	app := apps[0]
+	entries := getAppActionCatalog(ctx, app)
+	entry := findCatalogEntry(entries, actionName)
+	if entry == nil {
+		names := []string{}
+		for _, candidate := range rankCatalogEntries(entries, actionName, nil, nil, 5) {
+			names = append(names, candidate.Action)
+		}
+		writeJSON(resp, 404, appActionNotFoundResponse{
+			Success: false,
+			Reason:  fmt.Sprintf("Action '%s' not found in %s", catalogTruncate(actionName, 80), app.Name),
+			Closest: names,
+		})
+		return
+	}
+
+	ready := getCatalogReadiness(ctx, user.ActiveOrg.Id, []WorkflowApp{app})[app.ID]
+	shownEntry := *entry
+	if request.URL.Query().Get("debug") != "true" {
+		shownEntry.SearchText = ""
+	}
+	output := appActionResponse{
+		Success: true,
+		Entry:   shownEntry,
+		Ready:   ready,
+	}
+	if !ready {
+		output.ConnectURL = fmt.Sprintf("/apps/%s", app.ID)
+	}
+	if headersValue := catalogHeadersValue(entry); len(headersValue) > 0 {
+		output.HeadersValue = headersValue
+		output.HeadersNote = "When you add this action as a workflow node, set its 'headers' parameter to headers_value. Agent calls send these headers automatically; pass a header by name to override it."
+	}
+
+	writeJSON(resp, 200, output)
+}
+
+// ---- Platform lookups (Shuffle Apps): who the user is, their orgs, workflows and app credentials ----
+// Small, secret-free views for agents and MCP clients. The full routes (/me, /workflows,
+// /apps/authentication) return API keys, sessions, credential objects or whole workflows.
+
+type minimalOrg struct {
+	Id          string `json:"id"`
+	Active      bool   `json:"active"`
+	Name        string `json:"name,omitempty"`
+	ParentOrgId string `json:"parent_org_id,omitempty"`
+	RegionUrl   string `json:"region_url,omitempty"`
+}
+
+type minimalUser struct {
+	Id       string `json:"id"`
+	Username string `json:"username"`
+	Role     string `json:"role"`
+}
+
+type minimalActiveOrg struct {
+	Id        string `json:"id"`
+	Name      string `json:"name"`
+	RegionUrl string `json:"region_url"`
+}
+
+type minimalUserResponse struct {
+	Success   bool             `json:"success"`
+	User      minimalUser      `json:"user"`
+	ActiveOrg minimalActiveOrg `json:"active_org"`
+	Orgs      []minimalOrg     `json:"orgs"`
+	OrgsTotal int              `json:"orgs_total,omitempty"` // only when orgs was capped
+	Next      string           `json:"next"`
+}
+
+// GET /api/v1/me/minimal
+func HandleGetCurrentUser(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	// One (cached) GetOrg per org, capped at maxOrgs. Add paging if users with more orgs need all of them.
+	const maxOrgs = 100
+	ctx := GetContext(request)
+	orgs := []minimalOrg{}
+	for _, orgId := range user.Orgs {
+		if len(orgs) >= maxOrgs {
+			break
+		}
+
+		entry := minimalOrg{Id: orgId, Active: orgId == user.ActiveOrg.Id}
+		if org, err := GetOrg(ctx, orgId); err == nil && org != nil {
+			entry.Name = org.Name
+			entry.ParentOrgId = org.CreatorOrg
+			entry.RegionUrl = org.RegionUrl
+		}
+		orgs = append(orgs, entry)
+	}
+
+	output := minimalUserResponse{
+		Success: true,
+		User: minimalUser{
+			Id:       user.Id,
+			Username: user.Username,
+			Role:     user.Role,
+		},
+		ActiveOrg: minimalActiveOrg{
+			Id:        user.ActiveOrg.Id,
+			Name:      user.ActiveOrg.Name,
+			RegionUrl: user.ActiveOrg.RegionUrl,
+		},
+		Orgs: orgs,
+		Next: "Every tool acts in active_org. List its workflows with get_workflows and its app credentials with get_app_authentications.",
+	}
+	if len(user.Orgs) > maxOrgs {
+		output.OrgsTotal = len(user.Orgs)
+	}
+
+	writeJSON(resp, 200, output)
+}
+
+type minimalWorkflowRow struct {
+	Id          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tags        []string `json:"tags"`
+	Triggers    []string `json:"triggers"`
+	Apps        []string `json:"apps"`
+	Nodes       int      `json:"nodes"`
+	Valid       bool     `json:"valid"`
+	Edited      int64    `json:"edited"`
+	LastRuntime int64    `json:"last_runtime"`
+}
+
+type minimalWorkflowsResponse struct {
+	Success   bool                 `json:"success"`
+	Total     int                  `json:"total"`
+	Offset    int                  `json:"offset"`
+	Workflows []minimalWorkflowRow `json:"workflows"`
+	Next      string               `json:"next"`
+}
+
+// GET /api/v1/workflows/minimal?query=&limit=&offset=
+func HandleGetWorkflowsMinimal(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	limit := 25
+	if value, err := strconv.Atoi(request.URL.Query().Get("limit")); err == nil && value > 0 {
+		limit = value
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := 0
+	if value, err := strconv.Atoi(request.URL.Query().Get("offset")); err == nil && value > 0 {
+		offset = value
+	}
+	query := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("query")))
+
+	// Filters the org's first 1000 workflows in memory. Move the filter into the query if orgs have more.
+	ctx := GetContext(request)
+	workflows, err := GetAllWorkflowsByQuery(ctx, user, 1000, "")
+	if err != nil {
+		writeJSONReason(resp, 500, "Failed loading workflows")
+		return
+	}
+
+	// Same visibility as GET /api/v1/workflows
+	matched := []Workflow{}
+	for _, workflow := range workflows {
+		if workflow.OrgId != user.ActiveOrg.Id && !ArrayContains(workflow.SuborgDistribution, user.ActiveOrg.Id) {
+			continue
+		}
+		if workflow.Hidden || (project.Environment == "cloud" && workflow.ExecutionEnvironment == "onprem") {
+			continue
+		}
+		if len(query) > 0 && !strings.Contains(strings.ToLower(workflow.Name+" "+workflow.Description+" "+strings.Join(workflow.Tags, " ")), query) {
+			continue
+		}
+		matched = append(matched, workflow)
+	}
+
+	sort.SliceStable(matched, func(i, j int) bool { return matched[i].Edited > matched[j].Edited })
+
+	page := []minimalWorkflowRow{}
+	for index := offset; index < len(matched) && len(page) < limit; index++ {
+		workflow := matched[index]
+
+		triggers := []string{}
+		for _, trigger := range workflow.Triggers {
+			if len(trigger.TriggerType) > 0 && !ArrayContains(triggers, strings.ToLower(trigger.TriggerType)) {
+				triggers = append(triggers, strings.ToLower(trigger.TriggerType))
+			}
+		}
+
+		apps := []string{}
+		for _, action := range workflow.Actions {
+			if len(action.AppName) > 0 && !ArrayContains(apps, action.AppName) && len(apps) < 10 {
+				apps = append(apps, action.AppName)
+			}
+		}
+
+		page = append(page, minimalWorkflowRow{
+			Id:          workflow.ID,
+			Name:        workflow.Name,
+			Description: catalogTruncate(workflow.Description, 200),
+			Tags:        workflow.Tags,
+			Triggers:    triggers,
+			Apps:        apps,
+			Nodes:       len(workflow.Actions),
+			Valid:       workflow.IsValid,
+			Edited:      workflow.Edited,
+			LastRuntime: workflow.LastRuntime,
+		})
+	}
+
+	output := minimalWorkflowsResponse{
+		Success:   true,
+		Total:     len(matched),
+		Offset:    offset,
+		Workflows: page,
+		Next:      "Read one workflow's nodes with get_minimal_workflow (workflow_id). Narrow the list with query.",
+	}
+	if offset+len(page) < len(matched) {
+		output.Next = fmt.Sprintf("%d more: call again with offset %d, or narrow with query. Read one workflow's nodes with get_minimal_workflow (workflow_id).", len(matched)-offset-len(page), offset+len(page))
+	}
+
+	writeJSON(resp, 200, output)
+}
+
+type minimalAppAuth struct {
+	Id            string `json:"id"`
+	Label         string `json:"label"`
+	AppName       string `json:"app_name"`
+	AppId         string `json:"app_id"`
+	Active        bool   `json:"active"`
+	Status        string `json:"status"` // valid, invalid or untested
+	WorkflowCount int64  `json:"workflow_count"`
+	Edited        int64  `json:"edited"`
+}
+
+type minimalAppAuthsResponse struct {
+	Success         bool             `json:"success"`
+	Authentications []minimalAppAuth `json:"authentications"`
+	Next            string           `json:"next"`
+}
+
+// GET /api/v1/apps/authentication/minimal?app=
+// Never returns field values, not even the ones the full route decrypts (url, model).
+func HandleGetAppAuthenticationsMinimal(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+
+	user, err := HandleApiAuthentication(resp, request)
+	if err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	ctx := GetContext(request)
+	allAuths, err := GetAllWorkflowAppAuth(ctx, user.ActiveOrg.Id)
+	if err != nil {
+		writeJSONReason(resp, 500, "Failed loading app credentials")
+		return
+	}
+
+	appFilter := normalizeToolName(request.URL.Query().Get("app"))
+	auths := []minimalAppAuth{}
+	for _, auth := range allAuths {
+		if len(appFilter) > 0 && normalizeToolName(auth.App.Name) != appFilter && normalizeToolName(auth.App.ID) != appFilter {
+			continue
+		}
+
+		status := "untested"
+		if auth.Validation.ValidationRan {
+			status = "invalid"
+			if auth.Validation.Valid {
+				status = "valid"
+			}
+		}
+
+		auths = append(auths, minimalAppAuth{
+			Id:            auth.Id,
+			Label:         auth.Label,
+			AppName:       auth.App.Name,
+			AppId:         auth.App.ID,
+			Active:        auth.Active,
+			Status:        status,
+			WorkflowCount: auth.WorkflowCount,
+			Edited:        auth.Edited,
+		})
+	}
+
+	writeJSON(resp, 200, minimalAppAuthsResponse{
+		Success:         true,
+		Authentications: auths,
+		Next:            "Credential values are never shown. An app with an active credential is ready to use; for one without, send the user to /apps/<app_id> to connect it.",
+	})
 }
 
 func agentWorkflowSeenKey(workflowID string) string {
@@ -39580,6 +41001,7 @@ func GetWorkflowMinimal(resp http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
+	fromDraft := workflow != nil
 
 	// Fallback to DB if no cache
 	if workflow == nil {
@@ -39608,6 +41030,10 @@ func GetWorkflowMinimal(resp http.ResponseWriter, request *http.Request) {
 
 	// Build minimal workflow
 	minimalWorkflow := BuildMinimalWorkflow(workflow)
+	if minimalWorkflow != nil && fromDraft {
+		minimalWorkflow.Draft = true
+		minimalWorkflow.DraftNote = "This is your unsaved draft, not the saved workflow. Save it with put_agent_update and \"operations\": [{\"op\": \"save_workflow\"}]."
+	}
 	if minimalWorkflow == nil {
 		log.Printf("[ERROR] Failed building minimal workflow %s", workflowId)
 		resp.WriteHeader(500)
@@ -39623,9 +41049,7 @@ func GetWorkflowMinimal(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	resp.Header().Set("Content-Type", "application/json")
-	resp.WriteHeader(200)
-	resp.Write(responseData)
+	writeJSONBody(resp, 200, responseData)
 }
 
 func generateNodeID() string {
@@ -39965,14 +41389,40 @@ const workflowBuilderAppName = "Shuffle_Workflows_Builder"
 const shuffleAppsAppId = "7db43ccd25261967b095cfbd467a75cc"
 const shuffleAppsAppName = "shuffle_apps"
 
-// Apps whose spec points at this backend: their actions run in-process instead of as an app run
+// Shuffle's own apps for security records and files, served by this backend. Incidents and
+// vulnerabilities are the long-standing apps workflows already use, over the /api/v2/{category} routes.
+const (
+	shuffleIncidentsAppId       = "48793430d21468f9e371ace402efcd8e"
+	shuffleVulnerabilitiesAppId = "a92601b227d534edb614986f5beedf52"
+	shuffleFilesAppId           = "a4fa8dc3da9273f9926fa9a936995b6a"
+)
+
+// The old app management app. Its lookups are covered by shuffle_apps, so agents don't get it.
+const appManagementAppId = "9f05339c05f9aaca4eeb35e6f13e41e6"
+
+// Apps whose spec points at this backend: their actions run in-process instead of as an app run.
+// shuffle_apps first: when two specs share an action (search, get_action) it answers.
+var internalAgentAppOrder = []string{
+	shuffleAppsAppId,
+	workflowBuilderAppId,
+	shuffleIncidentsAppId,
+	shuffleVulnerabilitiesAppId,
+	shuffleFilesAppId,
+}
+
 var internalAgentApps = map[string]string{
-	workflowBuilderAppId: workflowBuilderAppName,
-	shuffleAppsAppId:     shuffleAppsAppName,
+	workflowBuilderAppId:        workflowBuilderAppName,
+	shuffleAppsAppId:            shuffleAppsAppName,
+	shuffleIncidentsAppId:       "shuffle_incidents",
+	shuffleVulnerabilitiesAppId: "shuffle_vulnerabilities",
+	shuffleFilesAppId:           "shuffle_files",
 }
 
 // The backend's router, so internal app actions use the same routes as HTTP callers. Set by the backend at startup.
 var InternalRouter http.Handler
+
+// Set on in-process workflow builder calls (agents and MCP clients), so routes can tell them from the UI
+const workflowBuilderHeader = "X-Shuffle-Builder"
 
 type workflowBuilderRequest struct {
 	Method  string
@@ -40022,6 +41472,16 @@ func getWorkflowBuilderRequest(execution WorkflowExecution, decision AgentDecisi
 		return workflowBuilderRequest{}, false
 	}
 
+	if isRetiredBuilderAction(decision.Action) {
+		return workflowBuilderRequest{
+			Method: "GET",
+			Path:   "/api/v1/apps/actions/search",
+			Handler: func(resp http.ResponseWriter, request *http.Request) {
+				writeJSONReason(resp, 410, "This lookup was removed. Use search_actions with what the action should do (e.g. query 'list email messages'), then get_action on the one you pick.")
+			},
+		}, true
+	}
+
 	fields := map[string]string{}
 	for _, field := range decision.Fields {
 		value := field.Value
@@ -40032,13 +41492,14 @@ func getWorkflowBuilderRequest(execution WorkflowExecution, decision AgentDecisi
 		fields[normalizeToolName(field.Key)] = value
 	}
 
-	if sessionWorkflowID := getAgentSessionWorkflowID(execution); len(fields["workflowid"]) == 0 && len(sessionWorkflowID) > 0 && isWorkflowBuilderTemplate(getAgentNodeParam(execution, "template")) {
+	if sessionWorkflowID := getAgentSessionWorkflowID(execution); len(fields["workflowid"]) == 0 && len(sessionWorkflowID) > 0 {
 		fields["workflowid"] = sessionWorkflowID
 	}
 
 	// Every internal app is searched: the model often files the app lookup under the builder
 	ctx := context.Background()
-	for appId, appName := range internalAgentApps {
+	for _, appId := range internalAgentAppOrder {
+		appName := internalAgentApps[appId]
 		wrapper, err := GetOpenApiDatastore(ctx, appId)
 		if err != nil || len(wrapper.Body) == 0 {
 			continue
@@ -40060,13 +41521,22 @@ func getWorkflowBuilderRequest(execution WorkflowExecution, decision AgentDecisi
 	return workflowBuilderRequest{}, false
 }
 
+// An exact action name wins. Without one, the name minus its method also matches (search_actions for
+// get_search_actions), since the model often drops the prefix the spec gives an action.
 func findInternalAppRequest(swagger *openapi3.Swagger, action string, fields map[string]string) (builderRequest workflowBuilderRequest, found bool, ok bool) {
-	for path, item := range swagger.Paths {
-		for method, operation := range item.Operations() {
-			if normalizeToolName(specActionName(method, operation.Summary)) == action {
-				builderRequest, ok = buildInternalAppRequest(path, method, operation, fields)
-				builderRequest.Resource = getAgentResourceSpec(operation)
-				return builderRequest, true, ok
+	for _, withoutMethod := range []bool{false, true} {
+		for path, item := range swagger.Paths {
+			for method, operation := range item.Operations() {
+				name := specActionName(method, operation.Summary)
+				if withoutMethod {
+					name = strings.TrimPrefix(name, strings.ToLower(method)+"_")
+				}
+
+				if normalizeToolName(name) == action {
+					builderRequest, ok = buildInternalAppRequest(path, method, operation, fields)
+					builderRequest.Resource = getAgentResourceSpec(operation)
+					return builderRequest, true, ok
+				}
 			}
 		}
 	}
@@ -40089,6 +41559,11 @@ func buildInternalAppRequest(path, method string, operation *openapi3.Operation,
 			value = strings.TrimSpace(fields[normalizeToolName(ValidateParameterName(param.Name))])
 		}
 
+		if len(value) == 0 && param.In != "body" {
+			// The model sometimes sends every field inside a JSON "body" instead
+			value = firstCatalogField(fields, param.Name)
+		}
+
 		if len(value) == 0 && param.Required && param.Example != nil {
 			value = fmt.Sprintf("%v", param.Example)
 		}
@@ -40108,8 +41583,8 @@ func buildInternalAppRequest(path, method string, operation *openapi3.Operation,
 	}
 
 	body := fields["body"]
-	if len(body) == 0 {
-		body = getAppLookupBody(fields)
+	if len(strings.TrimSpace(body)) == 0 {
+		body = bodyFromSeparateFields(operation, fields)
 	}
 
 	if len(query) > 0 {
@@ -40123,33 +41598,81 @@ func buildInternalAppRequest(path, method string, operation *openapi3.Operation,
 	}, true
 }
 
-// The model sometimes sends app_names as its own field instead of inside body
-func getAppLookupBody(fields map[string]string) string {
-	lookup := map[string][]string{}
-	for key, field := range map[string]string{"appnames": "app_names", "appname": "app_names", "name": "app_names", "appids": "app_ids", "appid": "app_ids"} {
-		value := strings.TrimSpace(fields[key])
-		if len(value) == 0 {
-			continue
+// Builds a JSON body from separate fields when the caller sent no "body" (MCP clients pass name and
+// description as their own arguments). The keys come from the spec's body example, as the builder
+// specs have no body schema. Values that are JSON (e.g. an operations array) go in as JSON.
+func bodyFromSeparateFields(operation *openapi3.Operation, fields map[string]string) string {
+	example := ""
+	for _, ref := range operation.Parameters {
+		if ref != nil && ref.Value != nil && ref.Value.In == "body" && ref.Value.Example != nil {
+			example = fmt.Sprintf("%v", ref.Value.Example)
 		}
-
-		values := []string{}
-		if json.Unmarshal([]byte(value), &values) != nil {
-			values = strings.Split(value, ",")
-		}
-
-		for _, item := range values {
-			if item = strings.TrimSpace(item); len(item) > 0 {
-				lookup[field] = append(lookup[field], item)
+	}
+	if len(example) == 0 && operation.RequestBody != nil && operation.RequestBody.Value != nil {
+		for _, media := range operation.RequestBody.Value.Content {
+			if media != nil && media.Example != nil {
+				example = fmt.Sprintf("%v", media.Example)
+				break
 			}
 		}
 	}
 
-	if len(lookup) == 0 {
+	keys := map[string]interface{}{}
+	if json.Unmarshal([]byte(example), &keys) != nil {
 		return ""
 	}
 
-	body, _ := json.Marshal(lookup)
-	return string(body)
+	body := map[string]interface{}{}
+	for key := range keys {
+		value := strings.TrimSpace(fields[normalizeToolName(key)])
+		if len(value) == 0 {
+			continue
+		}
+
+		if (strings.HasPrefix(value, "[") || strings.HasPrefix(value, "{")) && json.Valid([]byte(value)) {
+			body[key] = json.RawMessage(value)
+		} else {
+			body[key] = value
+		}
+	}
+
+	if len(body) == 0 {
+		return ""
+	}
+
+	marshalled, _ := json.Marshal(body)
+	return string(marshalled)
+}
+
+// First non-empty field among the given names (normalized like the builder fields). Also reads
+// them from a JSON "body" field, which the model sometimes sends instead of separate fields.
+func firstCatalogField(fields map[string]string, names ...string) string {
+	bodyFields := map[string]interface{}{}
+	if body := strings.TrimSpace(fields["body"]); strings.HasPrefix(body, "{") {
+		if err := json.Unmarshal([]byte(body), &bodyFields); err != nil {
+			// Not a JSON object after all: only the separate fields are used
+			bodyFields = map[string]interface{}{}
+		}
+	}
+	for _, name := range names {
+		for key, value := range bodyFields {
+			if normalizeToolName(key) == normalizeToolName(name) {
+				if text := strings.TrimSpace(fmt.Sprintf("%v", value)); len(text) > 0 && name != "body" {
+					return text
+				}
+			}
+		}
+	}
+
+	for _, name := range names {
+		if name == "body" && len(bodyFields) > 0 {
+			continue
+		}
+		if value := strings.TrimSpace(fields[normalizeToolName(name)]); len(value) > 0 {
+			return value
+		}
+	}
+	return ""
 }
 
 // Wraps the handler response in the same shape the builder app returns, so the agent reads it the same way
@@ -40158,6 +41681,7 @@ func runWorkflowBuilderRequest(builderRequest workflowBuilderRequest, apikey, or
 	request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", apikey))
 	request.Header.Set("Org-Id", orgId)
 	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(workflowBuilderHeader, "true")
 
 	if len(builderRequest.ExecutionId) > 0 {
 		request.Header.Set("Agent-Execution-Id", builderRequest.ExecutionId)
@@ -40166,6 +41690,9 @@ func runWorkflowBuilderRequest(builderRequest workflowBuilderRequest, apikey, or
 	recorder := httptest.NewRecorder()
 	if builderRequest.Handler != nil {
 		builderRequest.Handler(recorder, request)
+	} else if InternalRouter == nil {
+		recorder.WriteHeader(500)
+		recorder.Write([]byte(`{"success": false, "reason": "Internal router not ready"}`))
 	} else {
 		InternalRouter.ServeHTTP(recorder, request)
 	}
@@ -40195,6 +41722,398 @@ func runWorkflowBuilderRequest(builderRequest workflowBuilderRequest, apikey, or
 
 	result, _ := json.Marshal(wrapped)
 	return result
+}
+
+// ---- Unified MCP (/api/v1/mcp): every app through search, get_action, read and write ----
+// One MCP URL for the whole platform. Discovery is the action catalog (search, get_action) and every
+// call runs as the caller: the platform's own apps in-process, other apps through Singul like agent
+// calls. Both go through InternalRouter with the caller's own token, so its OAuth scopes still apply.
+
+const unifiedMCPInstructions = `Shuffle connects you to the user's security and IT apps, their workflows and Shuffle's own agents.
+1. search finds what you can do. With no arguments it lists the apps the user can use, their own first. With a query it ranks actions across all apps, including Shuffle itself (workflows and the workflow builder, incidents, vulnerabilities, files, users and orgs). With only app it lists that app's actions.
+2. get_action gives one action's exact arguments. Call it before read or write, and use its argument names.
+3. read runs actions that only look at data. write runs everything else. Deletes and actions in third-party apps return needs_confirm first: tell the user what will happen, and call write again with confirm: true only once they agree.
+4. An app with ready: false has no credentials yet. Give the user its connect_url instead of calling it.
+5. Shuffle has skills (playbooks) for workflow building, incident handling and vulnerability management. When a search result's app has a skill, read it first: read shuffle_apps get_skill_resource with that name. get_skills lists them all.
+6. Workflow edits (put_agent_update) are drafts until an operation saves them; check saved in the result.`
+
+func unifiedMCPTools() []MCPTool {
+	yes, no := true, false
+	appAction := map[string]MCPProperty{
+		"app":       {Type: "string", Description: "App name or ID, as search returned it"},
+		"action":    {Type: "string", Description: "Action name, as search returned it"},
+		"arguments": {Type: "object", Description: "The action's arguments by name, as get_action lists them"},
+	}
+	// Hybrid setups: run on a named on-prem environment (Orborus) and pick one of several saved credentials
+	runTarget := map[string]MCPProperty{
+		"environment": {Type: "string", Description: "Optional. Environment to run the app in, e.g. an on-prem one. Default: the org's default environment"},
+		"auth_id":     {Type: "string", Description: "Optional. ID of the saved credential to use, when the app has more than one"},
+	}
+	readProperties := map[string]MCPProperty{
+		"app":         appAction["app"],
+		"action":      appAction["action"],
+		"arguments":   appAction["arguments"],
+		"environment": runTarget["environment"],
+		"auth_id":     runTarget["auth_id"],
+	}
+
+	return []MCPTool{
+		{
+			Name:        "search",
+			Description: "Find apps and actions. No arguments: every app the user can use, their own first. query: actions that do it, ranked across all apps. app alone: all of that app's actions.",
+			InputSchema: MCPToolInputSchema{Type: "object", Properties: map[string]MCPProperty{
+				"query": {Type: "string", Description: "What you want to do, in plain words, e.g. 'list email messages' or 'create a workflow'"},
+				"app":   {Type: "string", Description: "Only search this app"},
+				"limit": {Type: "integer", Description: "Maximum results"},
+			}},
+			Annotations: &MCPToolAnnotations{Title: "Search apps and actions", ReadOnlyHint: &yes},
+		},
+		{
+			Name:        "get_action",
+			Description: "One action's full description: its arguments (types, required, defaults), safety and whether its app is ready. Call before read or write.",
+			InputSchema: MCPToolInputSchema{Type: "object", Required: []string{"app", "action"}, Properties: map[string]MCPProperty{
+				"app":    appAction["app"],
+				"action": appAction["action"],
+			}},
+			Annotations: &MCPToolAnnotations{Title: "Describe an action", ReadOnlyHint: &yes},
+		},
+		{
+			Name:        "read",
+			Description: "Run an action that only reads data (safety: read), e.g. list, search or get.",
+			InputSchema: MCPToolInputSchema{Type: "object", Required: []string{"app", "action"}, Properties: readProperties},
+			Annotations: &MCPToolAnnotations{Title: "Run a read action", ReadOnlyHint: &yes, OpenWorldHint: &yes},
+		},
+		{
+			Name:        "write",
+			Description: "Run an action that creates, changes or deletes something. Deletes and third-party app actions first return needs_confirm; call again with confirm: true once the user agrees.",
+			InputSchema: MCPToolInputSchema{Type: "object", Required: []string{"app", "action"}, Properties: map[string]MCPProperty{
+				"app":       appAction["app"],
+				"action":    appAction["action"],
+				"arguments": appAction["arguments"],
+				"confirm":     {Type: "boolean", Description: "true once the user has agreed to this action"},
+				"environment": runTarget["environment"],
+				"auth_id":     runTarget["auth_id"],
+			}},
+			Annotations: &MCPToolAnnotations{Title: "Run a write action", ReadOnlyHint: &no, DestructiveHint: &yes, OpenWorldHint: &yes},
+		},
+	}
+}
+
+func unifiedMCPArg(args map[string]interface{}, key string) string {
+	switch value := args[key].(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimSpace(value)
+	default:
+		marshalled, _ := json.Marshal(value)
+		return string(marshalled)
+	}
+}
+
+// The result of a unified MCP read or write on a third-party app, or why it didn't run
+type unifiedMCPResult struct {
+	Success      bool            `json:"success"`
+	Reason       string          `json:"reason,omitempty"`
+	NeedsConfirm bool            `json:"needs_confirm,omitempty"` // a question for the user, not an error
+	App          string          `json:"app,omitempty"`
+	Action       string          `json:"action,omitempty"`
+	Safety       string          `json:"safety,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Truncated    string          `json:"truncated,omitempty"`
+}
+
+// An MCP text content item, in tool results and prompt messages
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpPrompt struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type mcpPromptMessage struct {
+	Role    string         `json:"role"`
+	Content mcpTextContent `json:"content"`
+}
+
+// A tool call result counts as an error when it failed and isn't asking the user to confirm.
+// Internal calls come back wrapped as {success, status, url, body}.
+func isUnifiedMCPError(result interface{}) bool {
+	switch typed := result.(type) {
+	case unifiedMCPResult:
+		return !typed.Success && !typed.NeedsConfirm
+	case map[string]interface{}:
+		success, ok := typed["success"].(bool)
+		return ok && !success && typed["needs_confirm"] != true
+	}
+	return false
+}
+
+// Runs one action as the caller. read refuses anything that isn't a read; write asks for confirm before
+// deletes and before any call into a third-party app.
+func runUnifiedMCPAction(ctx context.Context, user User, token, tool string, args map[string]interface{}) interface{} {
+	fail := func(reason string) unifiedMCPResult {
+		return unifiedMCPResult{Success: false, Reason: reason}
+	}
+
+	appRef, actionName := unifiedMCPArg(args, "app"), unifiedMCPArg(args, "action")
+	apps := resolveAgentApps(ctx, user, getCatalogApps(ctx, user, true), []string{appRef}, []string{appRef})
+	if len(appRef) == 0 || len(apps) == 0 {
+		return fail(fmt.Sprintf("App %q not found. Use search to find it.", catalogTruncate(appRef, 80)))
+	}
+	app := apps[0]
+
+	entry := findCatalogEntry(getAppActionCatalog(ctx, app), actionName)
+	if entry == nil {
+		return fail(fmt.Sprintf("Action %q not found in %s. Use search with app %q to list its actions.", catalogTruncate(actionName, 80), app.Name, app.Name))
+	}
+
+	// The MCP connection's own limits (OAuth scopes) on apps and tools
+	appBlocked := len(user.AllowedApps) > 0 && !IsAppAllowedForOAuth(user.AllowedApps, app)
+	toolBlocked := len(user.AllowedTools) > 0 && !IsToolAllowedForOAuth(user.AllowedTools, entry.Action, app.ID, app.Name)
+	if appBlocked || toolBlocked {
+		return fail(fmt.Sprintf("This connection isn't allowed to use %s %s.", app.Name, entry.Action))
+	}
+
+	internalName, internal := internalAgentApps[app.ID]
+	if tool == "read" && entry.Safety != "read" {
+		return fail(fmt.Sprintf("%s is a %s action. Use write.", entry.Action, entry.Safety))
+	}
+
+	// Deletes always confirm; so does any change in a third-party app
+	needsConfirm := entry.Safety == "destructive" || (!internal && entry.Safety != "read")
+	if tool == "write" && needsConfirm && args["confirm"] != true {
+		reason := fmt.Sprintf("Not run yet: this changes data in %s. Tell the user exactly what it will do, and call write again with confirm: true once they agree.", app.Name)
+		return unifiedMCPResult{
+			Success:      false,
+			Reason:       reason,
+			NeedsConfirm: true,
+			App:          app.Name,
+			Action:       entry.Action,
+			Safety:       entry.Safety,
+		}
+	}
+
+	fields := []Valuereplace{}
+	if arguments, ok := args["arguments"].(map[string]interface{}); ok {
+		for key := range arguments {
+			fields = append(fields, Valuereplace{Key: key, Value: unifiedMCPArg(arguments, key)})
+		}
+	}
+
+	// Shuffle's own apps: in-process, exactly as an agent's decision runs them
+	if internal {
+		request, ok := getWorkflowBuilderRequest(WorkflowExecution{}, AgentDecision{Tool: internalName, Action: entry.Action, Fields: fields})
+		if !ok {
+			return fail(fmt.Sprintf("Couldn't build %s: a required argument is missing. Call get_action for %s %s.", entry.Action, app.Name, entry.Action))
+		}
+
+		return decodeBuilderResult(runWorkflowBuilderRequest(request, token, user.ActiveOrg.Id))
+	}
+
+	// Other apps: the same direct app call agents make (buildDirectAppAction, parseDirectAppResult),
+	// as the user, so their saved credentials are used
+	environment, reason := resolveUnifiedMCPEnvironment(ctx, user.ActiveOrg.Id, unifiedMCPArg(args, "environment"))
+	if len(reason) > 0 {
+		return fail(reason)
+	}
+	directAction := buildDirectAppAction(ctx, app, entry.Action, fields, environment)
+	if authId := unifiedMCPArg(args, "auth_id"); len(authId) > 0 {
+		if reason := checkUnifiedMCPAuth(ctx, user.ActiveOrg.Id, app, authId); len(reason) > 0 {
+			return fail(reason)
+		}
+		directAction.AuthenticationId = authId
+	}
+	actionBody, _ := json.Marshal(directAction)
+	runRequest := httptest.NewRequest("POST", fmt.Sprintf("/api/v1/apps/%s/run?delete=false&timeout=40", app.ID), bytes.NewReader(actionBody))
+	runRequest.Header.Set("Authorization", "Bearer "+token)
+	runRequest.Header.Set("Org-Id", user.ActiveOrg.Id)
+	runRequest.Header.Set("Content-Type", "application/json")
+	if InternalRouter == nil {
+		return fail("Internal router not ready")
+	}
+	recorder := httptest.NewRecorder()
+	InternalRouter.ServeHTTP(recorder, runRequest)
+
+	if recorder.Code >= 400 {
+		return fail(fmt.Sprintf("%s %s failed before the app ran (HTTP %d): %s", app.Name, entry.Action, recorder.Code, catalogTruncate(recorder.Body.String(), 500)))
+	}
+
+	raw, err := parseDirectAppResult(recorder.Body.Bytes(), user.ActiveOrg.Id, app.ID, entry.Action)
+	output := unifiedMCPResult{Success: err == nil, App: app.Name, Action: entry.Action}
+
+	// MCP has no agent run to store large results in, so they're cut at 60000 bytes.
+	if len(raw) > 60000 {
+		output.Result = jsonString(truncateUTF8(string(raw), 60000))
+		output.Truncated = fmt.Sprintf("The result was %d characters; only the first 60000 are shown. Narrow the request (filters, limits) to see the rest.", len(raw))
+		return output
+	}
+
+	// JSON results go in as JSON, anything else as a string
+	if json.Valid(raw) {
+		output.Result = json.RawMessage(raw)
+	} else {
+		output.Result = jsonString(string(raw))
+	}
+	return output
+}
+
+// value as a JSON string
+func jsonString(value string) json.RawMessage {
+	marshalled, err := json.Marshal(value)
+	if err != nil {
+		return json.RawMessage(`""`)
+	}
+	return marshalled
+}
+
+// An in-process call's JSON result, or a failure saying it couldn't be read
+func decodeBuilderResult(raw []byte) interface{} {
+	var result interface{}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		log.Printf("[WARNING] Unified MCP: unreadable in-process result: %s", err)
+		return unifiedMCPResult{Success: false, Reason: "The call returned a response that isn't JSON: " + catalogTruncate(string(raw), 300)}
+	}
+	return result
+}
+
+// The environment a unified MCP read/write runs in. Empty = the org's default, as before.
+// Names are matched case-insensitively, so a typo fails here instead of queueing a run no Orborus picks up.
+func resolveUnifiedMCPEnvironment(ctx context.Context, orgId, name string) (string, string) {
+	if len(name) == 0 {
+		return "", ""
+	}
+
+	environments, err := GetEnvironments(ctx, orgId)
+	if err != nil {
+		return "", "Couldn't load this org's environments: " + err.Error()
+	}
+
+	available := []string{}
+	for _, env := range environments {
+		if env.Archived {
+			continue
+		}
+		if strings.EqualFold(env.Name, name) {
+			return env.Name, ""
+		}
+		available = append(available, env.Name)
+	}
+	return "", fmt.Sprintf("Environment %q not found. Available: %s", catalogTruncate(name, 80), strings.Join(available, ", "))
+}
+
+// An auth_id must be a saved credential of this org, for this app
+func checkUnifiedMCPAuth(ctx context.Context, orgId string, app WorkflowApp, authId string) string {
+	auths, err := GetAllWorkflowAppAuth(ctx, orgId)
+	if err != nil {
+		return "Couldn't load this org's credentials: " + err.Error()
+	}
+
+	for _, auth := range auths {
+		if auth.Id != authId {
+			continue
+		}
+		if auth.App.ID != app.ID && !strings.EqualFold(auth.App.Name, app.Name) {
+			return fmt.Sprintf("Credential %s is for %s, not %s.", authId, auth.App.Name, app.Name)
+		}
+		return ""
+	}
+	return fmt.Sprintf("Credential %q not found in this org. List them with read on shuffle_apps get_app_authentications.", catalogTruncate(authId, 80))
+}
+
+// The MCP methods of the bare /api/v1/mcp. handled is false for what the caller already answers
+// (ping, notifications, resources).
+func HandleUnifiedMCP(ctx context.Context, request MCPRequest, user User, token string) (MCPResponse, bool) {
+	// Calls run as the user, as MCP's agent path always has: an MCP token's mcp:execute scope isn't accepted
+	// by every route (workflows, files). The token's own app and tool limits are checked in runUnifiedMCPAction.
+	if len(user.ApiKey) > 0 {
+		token = user.ApiKey
+	}
+
+	response := MCPResponse{Jsonrpc: "2.0", ID: request.ID}
+	if response.ID == nil {
+		response.ID = 0
+	}
+
+	switch request.Method {
+	case "initialize":
+		protocolVersion := strings.TrimSpace(request.Params.ProtocolVersion)
+		if len(protocolVersion) == 0 {
+			protocolVersion = "2024-11-05"
+		}
+		response.Result = map[string]interface{}{
+			"protocolVersion": protocolVersion,
+			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}, "prompts": map[string]interface{}{}},
+			"serverInfo":      MCPServerInfo{Name: "Shuffle", Version: "1.0.0"},
+			"instructions":    unifiedMCPInstructions,
+		}
+
+	case "tools/list":
+		response.Result = map[string]interface{}{"tools": unifiedMCPTools()}
+
+	case "prompts/list":
+		prompts := []mcpPrompt{}
+		for _, skill := range loadAgentSkills() {
+			prompts = append(prompts, mcpPrompt{Name: skill.Name, Description: skill.Description})
+		}
+		sort.Slice(prompts, func(i, j int) bool { return prompts[i].Name < prompts[j].Name })
+		response.Result = map[string]interface{}{"prompts": prompts}
+
+	case "prompts/get":
+		skill, ok := loadAgentSkills()[strings.TrimSpace(request.Params.Name)]
+		if !ok {
+			response.Result = map[string]interface{}{"description": "No such prompt", "messages": []mcpPromptMessage{}}
+			break
+		}
+		text := "Work as described below, using the Shuffle tools. Where it shows an agent decision (tool, action, fields), call read or write with that app, action and the fields as arguments.\n\n" + skill.Body
+		response.Result = map[string]interface{}{
+			"description": skill.Description,
+			"messages":    []mcpPromptMessage{{Role: "user", Content: mcpTextContent{Type: "text", Text: text}}},
+		}
+
+	case "tools/call":
+		args := request.Params.Arguments
+		if args == nil {
+			args = map[string]interface{}{}
+		}
+
+		var result interface{}
+		switch request.Params.Name {
+		case "search":
+			query := neturl.Values{"include_internal": {"true"}}
+			for _, key := range []string{"query", "app", "limit"} {
+				if value := unifiedMCPArg(args, key); len(value) > 0 {
+					query.Set(key, value)
+				}
+			}
+			searchRequest := workflowBuilderRequest{Method: "GET", Path: "/api/v1/apps/actions/search?" + query.Encode()}
+			result = decodeBuilderResult(runWorkflowBuilderRequest(searchRequest, token, user.ActiveOrg.Id))
+		case "get_action":
+			path := fmt.Sprintf("/api/v1/apps/%s/actions/%s?include_internal=true", neturl.PathEscape(unifiedMCPArg(args, "app")), neturl.PathEscape(unifiedMCPArg(args, "action")))
+			result = decodeBuilderResult(runWorkflowBuilderRequest(workflowBuilderRequest{Method: "GET", Path: path}, token, user.ActiveOrg.Id))
+		case "read", "write":
+			result = runUnifiedMCPAction(ctx, user, token, request.Params.Name, args)
+		default:
+			result = unifiedMCPResult{Success: false, Reason: fmt.Sprintf("Unknown tool '%s'. Use search, get_action, read or write.", request.Params.Name)}
+		}
+
+		marshalled, err := json.Marshal(result)
+		if err != nil {
+			marshalled = []byte(failureJSON("Failed encoding the result: " + err.Error()))
+		}
+		response.Result = map[string]interface{}{
+			"content": []mcpTextContent{{Type: "text", Text: string(marshalled)}},
+			"isError": isUnifiedMCPError(result),
+		}
+
+	default:
+		return response, false
+	}
+
+	return response, true
 }
 
 // Agent resources: what an action created or changed (a workflow, an incident ...), so the
@@ -40280,7 +42199,7 @@ func getJSONPathString(value interface{}, path string) string {
 }
 
 // Adds the resource to an app action's result. Apps return {"status", "body", ...}; the paths are read from body.
-// ponytail: loads the app's spec on every successful call, cache the parsed spec if it shows up in profiles
+// Loads the app's spec on every successful call. Cache the parsed spec if this shows up in profiles.
 func withAppActionResource(appId, actionName string, result []byte) []byte {
 	parsed := map[string]interface{}{}
 	if len(appId) == 0 || json.Unmarshal(result, &parsed) != nil {
@@ -40432,6 +42351,48 @@ func runWorkflowBuilderDecisionInProcess(execution WorkflowExecution, decision A
 	return result, "", builderRequest.AppName, []string{}, decision.Action, nil
 }
 
+// How long the agent's unsaved edits are kept
+const agentWorkflowDraftMinutes = 24 * 60
+
+var nodeReferencePattern = regexp.MustCompile(`\$([A-Za-z0-9_]+)`)
+
+// Node references are always lowercase ($find_invite_emails, not $Find_Invite_Emails). Only the label part
+// changes: the field path after it is left as written, as API fields can be case-sensitive.
+func lowercaseNodeReferences(workflow *Workflow, operations []WorkflowOperation) {
+	labels := map[string]bool{}
+	addLabel := func(label string) {
+		if len(label) > 0 {
+			labels[strings.ToLower(strings.ReplaceAll(label, " ", "_"))] = true
+		}
+	}
+	if workflow != nil {
+		for _, action := range workflow.Actions {
+			addLabel(action.Label)
+		}
+		for _, trigger := range workflow.Triggers {
+			addLabel(trigger.Label)
+		}
+	}
+	for _, operation := range operations {
+		node := struct {
+			Label string `json:"label"`
+		}{}
+		if json.Unmarshal(operation.Data, &node) == nil {
+			addLabel(node.Label)
+		}
+	}
+
+	for i := range operations {
+		operations[i].Data = nodeReferencePattern.ReplaceAllFunc(operations[i].Data, func(match []byte) []byte {
+			lower := strings.ToLower(string(match[1:]))
+			if labels[lower] {
+				return []byte("$" + lower)
+			}
+			return match
+		})
+	}
+}
+
 func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Request) {
 	cors := HandleCors(resp, request)
 	if cors {
@@ -40540,6 +42501,8 @@ func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Reque
 	// Collect stream ops as we apply each operation.
 	var streamOps []StreamWorkflowOperation
 
+	lowercaseNodeReferences(workflow, setOpsReq.Operations)
+
 	for opIndex, operation := range setOpsReq.Operations {
 		if operation.Op == "save_workflow" {
 			shouldSaveDB = true
@@ -40617,7 +42580,8 @@ func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Reque
 		return
 	}
 
-	cacheErr = SetCache(ctx, cacheKey, workflowBytes, 30)
+	// The draft outlives approvals the user leaves waiting (a 30 minute draft lost whole builds)
+	cacheErr = SetCache(ctx, cacheKey, workflowBytes, agentWorkflowDraftMinutes)
 	if cacheErr != nil {
 		log.Printf("[WARNING] Failed caching workflow: %s", cacheErr)
 		// Don't fail the request, cache is best-effort
@@ -40812,8 +42776,13 @@ func HandleAgentWorkflowOperations(resp http.ResponseWriter, request *http.Reque
 		OperationsApplied: len(setOpsReq.Operations),
 		Workflow:          minWf,
 		IDMapping:         tempIDMap, // Include temp_id → real_id mappings
-		CacheExpiresIn:    1800,
+		CacheExpiresIn:    agentWorkflowDraftMinutes * 60,
 		Validation:        validateWorkflowForAgent(ctx, workflow, agentLatestRun(ctx, workflowID)),
+	}
+	response.Saved = shouldSaveDB
+	if !shouldSaveDB {
+		response.Message = fmt.Sprintf("Applied %d operations to a draft. NOT saved: the workflow itself is unchanged until you save.", len(setOpsReq.Operations))
+		response.Next = fmt.Sprintf(`Save with put_agent_update and "operations": [{"op": "save_workflow"}] (or add it to your next call). Unsaved drafts expire in %d minutes.`, agentWorkflowDraftMinutes)
 	}
 
 	resp.Header().Set("Content-Type", "application/json")
@@ -41304,6 +43273,15 @@ func opAddNodeWithMapping(ctx context.Context, user User, wf *Workflow, op *Work
 	return nil
 }
 
+func hasValidStartNode(wf *Workflow) bool {
+	for _, action := range wf.Actions {
+		if len(wf.Start) > 0 && action.ID == wf.Start {
+			return true
+		}
+	}
+	return false
+}
+
 func opAddNode(ctx context.Context, user User, wf *Workflow, op *WorkflowOperation) error {
 	env := wf.ExecutionEnvironment
 	if len(env) == 0 {
@@ -41417,6 +43395,15 @@ func opAddNode(ctx context.Context, user User, wf *Workflow, op *WorkflowOperati
 		} else {
 			// No position hint: append at end
 			wf.Actions = append(wf.Actions, newAction)
+		}
+
+		// Workflows made by the builder start empty: the first action becomes the start node.
+		// A later set_start_node in the same update still overrides it.
+		if !hasValidStartNode(wf) {
+			wf.Start = newAction.ID
+			for i := range wf.Actions {
+				wf.Actions[i].IsStartNode = wf.Actions[i].ID == newAction.ID
+			}
 		}
 
 		return nil
@@ -42253,13 +44240,10 @@ func workflowToolHandler(run func(tc agentToolContext, fields map[string]string)
 }
 
 
+// Template aliases live in skills/workflow-builder/SKILL.md (metadata.templates)
 func isWorkflowBuilderTemplate(template string) bool {
-	switch strings.ToLower(strings.TrimSpace(template)) {
-	case "workflow-edit", "edit-workflow", "build-workflows", "workflow-builder":
-		return true
-	}
-
-	return false
+	skill, ok := agentSkillForTemplate(template)
+	return ok && skill.Name == "workflow-builder"
 }
 
 func getAgentNodeParam(execution WorkflowExecution, name string) string {
@@ -43343,7 +45327,7 @@ func runAgentGetWorkflowRun(tc agentToolContext, fields map[string]string) map[s
 			entry["error_kind"] = outcome.ErrorKind
 			if outcome.ErrorKind == "auth" {
 				entry["hint"] = "This is the workflow node's credentials failing, not your own tool call. Editing the node's parameters won't fix it."
-				entry["next"] = agentToolNext("Get the app's setup_url and ask the user to authenticate it again.", agentToolCall(agentToolAppsName, "post_get_app_actions_summary", "body", fmt.Sprintf(`{"app_names": [%q]}`, outcome.Action.AppName)))
+				entry["next"] = agentToolNext("Get the app's connect_url and ask the user to authenticate it again.", agentToolCall(shuffleAppsAppName, "get_action", "app", outcome.Action.AppName, "action", outcome.Action.Name))
 			}
 		}
 
@@ -43384,7 +45368,7 @@ func runAgentGetWorkflowRun(tc agentToolContext, fields map[string]string) map[s
 	case len(summary.Failed) > 0 && focus == nil:
 		failed := summary.Failed[0]
 		if failed.ErrorKind == "auth" {
-			result["next"] = agentToolNext("The failure is a credentials problem. Ask the user to authenticate the app again.", agentToolCall(agentToolAppsName, "post_get_app_actions_summary", "body", fmt.Sprintf(`{"app_names": [%q]}`, failed.Action.AppName)))
+			result["next"] = agentToolNext("The failure is a credentials problem. Ask the user to authenticate the app again.", agentToolCall(shuffleAppsAppName, "get_action", "app", failed.Action.AppName, "action", failed.Action.Name))
 		} else {
 			result["next"] = agentToolNext("See the failing node's full parameters and result before fixing it.", agentToolCall(agentToolBuilderName, "get_workflow_run", "execution_id", run.ExecutionId, "node", failed.Action.Label))
 		}
@@ -44166,12 +46150,12 @@ func validateWorkflowForAgent(ctx context.Context, workflow *Workflow, latestRun
 			}
 
 			if secret := agentFindSecret(param.Value); len(secret) > 0 {
-				add("warning", action.Label, "hardcoded_secret", fmt.Sprintf("Parameter '%s' contains what looks like a %s. Anyone who can open the workflow can read it, and it stops working once it expires.", param.Name, secret), "Clear it and use the app's saved credentials. post_get_app_actions_summary returns a setup_url if the app isn't authenticated.")
+				add("warning", action.Label, "hardcoded_secret", fmt.Sprintf("Parameter '%s' contains what looks like a %s. Anyone who can open the workflow can read it, and it stops working once it expires.", param.Name, secret), "Clear it and use the app's saved credentials. get_action returns a connect_url if the app isn't authenticated.")
 			}
 		}
 
 		if hasCredentialParams && !credentialsFilled && len(action.AuthenticationId) == 0 {
-			add("warning", action.Label, "needs_credentials", fmt.Sprintf("%s has no credentials attached.", action.AppName), fmt.Sprintf("Call post_get_app_actions_summary for %s to get its setup_url, and ask the user to authenticate.", action.AppName))
+			add("warning", action.Label, "needs_credentials", fmt.Sprintf("%s has no credentials attached.", action.AppName), fmt.Sprintf("Call get_action for %s (action %s) to get its connect_url, and ask the user to authenticate.", action.AppName, action.Name))
 		}
 
 		for _, ref := range describeAgentRefs(action.Parameters, workflow, latestRun) {

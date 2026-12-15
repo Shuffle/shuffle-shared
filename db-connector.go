@@ -2012,6 +2012,8 @@ func GetApp(ctx context.Context, id string, user User, skipCache bool) (*Workflo
 		if actions, ok := getLocalAppSpecActions(app.ID); ok {
 			app.Actions = actions
 		}
+	} else if localApp, ok := getLocalAppSpecApp(id); ok {
+		return &localApp, nil
 	}
 
 	return app, err

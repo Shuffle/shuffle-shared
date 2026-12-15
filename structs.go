@@ -5335,6 +5335,11 @@ type AgentDecisionRunDetails struct {
 	DebugUrl       string   `json:"debug_url,omitempty" datastore:"debug_url"`
 	CategoryLabels []string `json:"category_labels,omitempty" datastore:"category_labels"`
 	ActionName     string   `json:"action_name,omitempty" datastore:"action_name"`
+
+	// Builder approvals: set by the backend when it holds a step, never by the model.
+	// Approving a held step approves this scope for the rest of the chat.
+	ApprovalScope  string `json:"approval_scope,omitempty" datastore:"approval_scope"`
+	ApprovalCovers string `json:"approval_covers,omitempty" datastore:"approval_covers"`
 }
 
 // Each decision
@@ -5534,6 +5539,10 @@ type MinimalWorkflow struct {
 	Triggers       []MinimalTrigger `json:"triggers"`
 	Errors         []string         `json:"errors,omitempty"`
 	StartTriggerID string           `json:"start_trigger_id,omitempty"`
+
+	// Set when this is an unsaved agent draft (put_agent_update without save_workflow), not the saved workflow
+	Draft     bool   `json:"draft,omitempty"`
+	DraftNote string `json:"draft_note,omitempty"`
 }
 
 type NGramItem struct {
@@ -6391,6 +6400,8 @@ type WorkflowSetOpsResponse struct {
 	Workflow          *MinimalWorkflow  `json:"workflow"`
 	IDMapping         map[string]string `json:"id_mapping,omitempty"` // Maps temp_id → real_id for new nodes
 	CacheExpiresIn    int               `json:"cache_expires_in"`     // seconds
+	Saved             bool              `json:"saved"`                // false: the edits are a draft until an operation saves them
+	Next              string            `json:"next,omitempty"`
 	Error             string            `json:"error,omitempty"`
 	FailedAtOp        int               `json:"failed_at_op,omitempty"`
 
@@ -6511,4 +6522,151 @@ type NotificationRequest struct {
 	Action      string `json:"action,omitempty"`
 	// General / FYI specific fields
 	ReferenceURL string `json:"reference_url,omitempty"`
+}
+
+// ---- Agent approvals ----
+
+// What to do with an agent step, and the scope and text the user sees when it is held
+type builderApproval struct {
+	Mode   string // "run", "ask" or "refuse"
+	Scope  string
+	Covers string
+}
+
+// A get_action result as stored on an earlier step, for which apps the chat already looked up
+type getActionRunResult struct {
+	Body struct {
+		Entry CatalogActionEntry `json:"entry"`
+		Ready bool               `json:"ready"`
+	} `json:"body"`
+}
+
+// A search_actions result as stored on an earlier step
+type searchActionsRunResult struct {
+	Body struct {
+		Results []CatalogSearchHit `json:"results"`
+	} `json:"body"`
+}
+
+// A builder step's response that created a workflow, see linkBuilderRunToCreatedWorkflow in cloudSync.go
+type createdWorkflowRunResult struct {
+	Body struct {
+		WorkflowId string `json:"workflow_id"`
+		Id         string `json:"id"`
+	} `json:"body"`
+}
+
+// The body of a builder edit_workflow step, for counting the nodes it adds
+type builderEditBody struct {
+	Operations []struct {
+		Op       string `json:"op"`
+		NodeType string `json:"node_type"`
+	} `json:"operations"`
+}
+
+// ---- Agent skills, see skills/*/SKILL.md ----
+
+// The frontmatter at the top of a SKILL.md
+type skillFrontmatter struct {
+	Name        string            `yaml:"name"`
+	Description string            `yaml:"description"`
+	Metadata    map[string]string `yaml:"metadata"`
+}
+
+// ---- Claude on Vertex AI (AI_MODEL=anthropic/<model>), see vertexAnthropicTransport in ai.go ----
+
+type vertexAnthropicTransport struct{}
+
+// Anthropic Messages API request, as Vertex's :streamRawPredict takes it
+type anthropicMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type anthropicRequest struct {
+	AnthropicVersion string             `json:"anthropic_version"`
+	MaxTokens        int                `json:"max_tokens"`
+	Messages         []anthropicMessage `json:"messages"`
+	Stream           bool               `json:"stream"`
+	System           string             `json:"system,omitempty"`
+	Temperature      *float32           `json:"temperature,omitempty"`
+}
+
+// The OpenAI streaming chunk the openai client reads
+type openAIStreamDelta struct {
+	Content string `json:"content,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int               `json:"index"`
+	Delta        openAIStreamDelta `json:"delta"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
+type openAIStreamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type openAIStreamChunk struct {
+	Object  string               `json:"object"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
+}
+
+// The OpenAI chat request the openai client sends, read to build the Anthropic one
+type openAIChatRequest struct {
+	Model               string   `json:"model"`
+	MaxTokens           int      `json:"max_tokens"`
+	MaxCompletionTokens int      `json:"max_completion_tokens"`
+	Temperature         *float32 `json:"temperature"`
+	Messages            []struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+	} `json:"messages"`
+}
+
+// One server-sent event from Anthropic's streaming Messages API
+type anthropicStreamEvent struct {
+	Type    string `json:"type"`
+	Message struct {
+		Usage struct {
+			InputTokens int `json:"input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+	Delta struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// ---- Text files in one call (agents and MCP), see HandleCreateTextFile in files.go ----
+
+// POST /api/v1/files/text
+type textFileRequest struct {
+	Filename  string `json:"filename"`
+	Content   string `json:"content"`
+	Namespace string `json:"namespace"`
+}
+
+type textFileResponse struct {
+	Success  bool   `json:"success"`
+	FileId   string `json:"file_id"`
+	Filename string `json:"filename"`
+	Size     int    `json:"size"`
+}
+
+// The /api/v1/files/create response
+type createdFileResponse struct {
+	Success bool   `json:"success"`
+	Id      string `json:"id"`
 }

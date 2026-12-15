@@ -1,6 +1,7 @@
 package shuffle
 
 import (
+	"unicode/utf8"
 	"bytes"
 	"cloud.google.com/go/datastore"
 	pb "cloud.google.com/go/datastore/apiv1/datastorepb"
@@ -11,7 +12,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"reflect"
+	"errors"
 	"fmt"
+	"github.com/frikky/kin-openapi/openapi3"
 	cache "github.com/patrickmn/go-cache"
 	uuid "github.com/satori/go.uuid"
 	"google.golang.org/api/option"
@@ -5113,5 +5117,518 @@ func TestDatastoreEnrichmentsTagsRevisionsSuborgAndTimeout(t *testing.T) {
 	}
 	if len(ttlKeys) != 1 || ttlKeys[0].Key != "fresh_key" {
 		t.Fatalf("expected expired_key to be auto-removed by category Timeout=120, got %+v", ttlKeys)
+	}
+}
+
+// ---- Agent approvals for every session ----
+
+func TestAgentApprovalScopes(t *testing.T) {
+	step := func(tool, action string) AgentDecision {
+		return AgentDecision{Tool: tool, Action: action, RunDetails: AgentDecisionRunDetails{Id: "d1"}}
+	}
+
+	// Shuffle's own apps: writes run, deletes ask
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "post_update_incident"), shuffleIncidentsAppId, "shuffle_incidents", "", &CatalogActionEntry{Action: "post_update_incident", Safety: "write"}, ""); kind != "builder" {
+		t.Fatalf("internal write should never ask, got kind %s", kind)
+	}
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "delete_incident"), shuffleIncidentsAppId, "shuffle_incidents", "", &CatalogActionEntry{Action: "delete_incident", Safety: "destructive"}, ""); kind != "destructive" {
+		t.Fatalf("internal delete should ask, got kind %s", kind)
+	}
+
+	// Matched by name when the app lookup didn't resolve it
+	if kind, _, _ := builderApprovalScope(step("shuffle_vulnerabilities", "patch_vulnerability"), "shuffle vulnerabilities", "shuffle_vulnerabilities", "", nil, ""); kind != "builder" {
+		t.Fatalf("internal write by name should never ask, got kind %s", kind)
+	}
+
+	// A third-party app's first read asks, and a later read of it runs once that was approved
+	kind, scope, _ := builderApprovalScope(step("virustotal", "get_ip_report"), "vt", "VirusTotal", "auth1", &CatalogActionEntry{Action: "get_ip_report", Safety: "read"}, "")
+	if mode, _ := decideBuilderApproval(nil, step("virustotal", "get_ip_report"), kind, scope); mode != "ask" {
+		t.Fatalf("first read of a new app should ask, got %s", mode)
+	}
+	approved := step("virustotal", "get_ip_report")
+	approved.RunDetails = AgentDecisionRunDetails{Id: "d0", ApprovalScope: scope}
+	approved.Fields = []Valuereplace{{Key: "approve", Value: "Approved to continue at now"}}
+	if mode, _ := decideBuilderApproval([]AgentDecision{approved}, step("virustotal", "get_ip_report"), kind, scope); mode != "run" {
+		t.Fatalf("approved read scope should run, got %s", mode)
+	}
+
+	// Apps configured on the agent count as approved, by name
+	if !isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "CrowdStrike Falcon") {
+		t.Fatalf("configured tool not recognised")
+	}
+	if isConfiguredAgentTool([]string{"app:0123456789abcdef0123456789abcdef:crowdstrike_falcon"}, "gmail") {
+		t.Fatalf("unconfigured tool treated as configured")
+	}
+}
+
+func TestLowercaseNodeReferences(t *testing.T) {
+	workflow := &Workflow{Actions: []Action{{Label: "Find Invite Emails"}}}
+	ops := []WorkflowOperation{{Op: "add_node", Data: json.RawMessage(`{"label":"Create Page","params":{"id":"$Find_Invite_Emails.body.messages.#0.id","other":"$Unknown_Var","next":"$Create_Page.body.Items"}}`)}}
+	lowercaseNodeReferences(workflow, ops)
+	want := `{"label":"Create Page","params":{"id":"$find_invite_emails.body.messages.#0.id","other":"$Unknown_Var","next":"$create_page.body.Items"}}`
+	if string(ops[0].Data) != want {
+		t.Fatalf("got %s", ops[0].Data)
+	}
+}
+
+// ---- Agent decisions without an action ----
+
+func TestMissingActionReason(t *testing.T) {
+	parsed := map[string]interface{}{}
+	if err := json.Unmarshal([]byte(missingActionReason(`Shuffle "Tools"`)), &parsed); err != nil {
+		t.Fatalf("reason is not valid JSON: %v", err)
+	}
+	if parsed["success"] != false || !strings.Contains(parsed["reason"].(string), `Shuffle "Tools"`) {
+		t.Fatalf("unexpected reason: %v", parsed)
+	}
+}
+
+// ---- Duplicating a workflow ----
+
+func TestResetDuplicatedWorkflow(t *testing.T) {
+	oldId := "11111111-1111-1111-1111-111111111111"
+	workflow := &Workflow{
+		Triggers: []Trigger{{
+			ID:     oldId,
+			Status: "running",
+			Parameters: []WorkflowAppActionParameter{
+				{Name: "url", Value: "https://shuffler.io/api/v1/hooks/webhook_" + oldId},
+				{Name: "tmp", Value: "webhook_" + oldId},
+			},
+		}},
+		Branches:           []Branch{{SourceID: oldId, DestinationID: "action-1"}},
+		ChildWorkflowIds:   []string{"child"},
+		SuborgDistribution: []string{"suborg"},
+	}
+
+	resetDuplicatedWorkflow(workflow)
+
+	trigger := workflow.Triggers[0]
+	if trigger.ID == oldId || len(trigger.ID) != 36 || trigger.Status != "uninitialized" {
+		t.Fatalf("trigger not reset: %+v", trigger)
+	}
+	for _, param := range trigger.Parameters {
+		if strings.Contains(param.Value, oldId) || !strings.Contains(param.Value, trigger.ID) {
+			t.Fatalf("param %s still points at the old trigger: %s", param.Name, param.Value)
+		}
+	}
+	if workflow.Branches[0].SourceID != trigger.ID || workflow.Branches[0].DestinationID != "action-1" {
+		t.Fatalf("branch not moved to the new trigger: %+v", workflow.Branches[0])
+	}
+	if len(workflow.ChildWorkflowIds) != 0 || len(workflow.SuborgDistribution) != 0 {
+		t.Fatalf("suborg links copied: %+v %+v", workflow.ChildWorkflowIds, workflow.SuborgDistribution)
+	}
+
+	// A trigger without an id gets one, and its parameters are left as they were
+	noId := &Workflow{Triggers: []Trigger{{Parameters: []WorkflowAppActionParameter{{Name: "cron", Value: "*/5 * * * *"}}}}}
+	resetDuplicatedWorkflow(noId)
+	if value := noId.Triggers[0].Parameters[0].Value; value != "*/5 * * * *" || len(noId.Triggers[0].ID) != 36 {
+		t.Fatalf("id-less trigger corrupted: id %q, cron %q", noId.Triggers[0].ID, value)
+	}
+}
+
+// ---- Vertex Claude stream: an interrupted stream fails instead of ending as a short reply ----
+
+type failingReader struct{ data *strings.Reader }
+
+func (r failingReader) Read(p []byte) (int, error) {
+	if r.data.Len() == 0 {
+		return 0, errors.New("connection reset")
+	}
+	return r.data.Read(p)
+}
+func (failingReader) Close() error { return nil }
+
+func TestAnthropicSSEToOpenAIEnd(t *testing.T) {
+	start := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n"
+	end := "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	run := func(src io.ReadCloser) (string, error) {
+		pr, pw := io.Pipe()
+		go anthropicSSEToOpenAI(src, pw, "claude")
+		out, err := io.ReadAll(pr)
+		return string(out), err
+	}
+
+	out, err := run(io.NopCloser(strings.NewReader(start + end)))
+	if err != nil || !strings.HasSuffix(out, "data: [DONE]\n\n") || !strings.Contains(out, `"content":"Hel"`) {
+		t.Fatalf("complete stream: err %v, out %q", err, out)
+	}
+
+	out, err = run(io.NopCloser(strings.NewReader(start)))
+	if err == nil || strings.Contains(out, "[DONE]") {
+		t.Fatalf("stream without message_stop must fail: err %v, out %q", err, out)
+	}
+
+	out, err = run(failingReader{strings.NewReader(start)})
+	if err == nil || !strings.Contains(err.Error(), "connection reset") || strings.Contains(out, "[DONE]") {
+		t.Fatalf("interrupted stream must fail: err %v, out %q", err, out)
+	}
+
+	saved := aiTransport
+	defer func() { aiTransport = saved }()
+	aiTransport = &http.Transport{ResponseHeaderTimeout: 90 * time.Second}
+	if vertexBaseTransport() != aiTransport {
+		t.Fatalf("vertex calls must use aiTransport and its timeout")
+	}
+}
+
+// ---- Approval: the model can't pick decision ids ----
+
+func TestStripModelApprovalsClearsIds(t *testing.T) {
+	decisions := stripModelApprovals([]AgentDecision{{
+		Action: "delete_file",
+		Fields: []Valuereplace{{Key: "approve", Value: "yes"}, {Key: "id", Value: "f1"}},
+		RunDetails: AgentDecisionRunDetails{Id: "approved-delete", ApprovalScope: "destructive:approved-delete", ApprovalCovers: "x"},
+	}})
+	got := decisions[0]
+	if got.RunDetails.Id != "" || got.RunDetails.ApprovalScope != "" || got.RunDetails.ApprovalCovers != "" || len(got.Fields) != 1 || got.Fields[0].Key != "id" {
+		t.Fatalf("model-set approval data kept: %+v", got)
+	}
+	for action, want := range map[string]string{"send_email": "singul", "ask": "standalone", "finish": "finish"} {
+		if got := expectedCategory(action); got != want {
+			t.Errorf("expectedCategory(%s) = %s, want %s", action, got, want)
+		}
+	}
+}
+
+// ---- Builder request bodies from separate fields ----
+
+func TestBodyFromSeparateFields(t *testing.T) {
+	createOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "minimal", In: "query", Example: "true"}},
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"name":"${name}","description":"${description}"}`}},
+	}}
+	updateOp := &openapi3.Operation{Parameters: openapi3.Parameters{
+		{Value: &openapi3.Parameter{Name: "body", In: "body", Example: `{"workflow_id": "${workflow_id}", "operations": []}`}},
+	}}
+
+	checks := []struct {
+		name   string
+		op     *openapi3.Operation
+		fields map[string]string
+		want   string
+	}{
+		{"create from name and description", createOp, map[string]string{"name": "Copy $x", "description": "d", "minimal": "true"}, `{"description":"d","name":"Copy $x"}`},
+		{"operations stay a JSON array", updateOp, map[string]string{"workflowid": "abc", "operations": `[{"op":"save_workflow"}]`}, `{"operations":[{"op":"save_workflow"}],"workflow_id":"abc"}`},
+		{"nothing matching gives no body", createOp, map[string]string{"other": "x"}, ""},
+		{"no JSON example gives no body", &openapi3.Operation{Parameters: openapi3.Parameters{{Value: &openapi3.Parameter{Name: "body", In: "body", Example: "1.2.3.4"}}}}, map[string]string{"name": "x"}, ""},
+	}
+	for _, check := range checks {
+		if got := bodyFromSeparateFields(check.op, check.fields); got != check.want {
+			t.Errorf("%s: got %s, want %s", check.name, got, check.want)
+		}
+	}
+
+	if request, ok := buildInternalAppRequest("/api/v1/workflows", "post", createOp, map[string]string{"body": `{"name":"kept"}`, "name": "ignored"}); !ok || string(request.Body) != `{"name":"kept"}` {
+		t.Errorf("a sent body must be used as is, got %s", request.Body)
+	}
+}
+
+// Unified MCP read/write take environment and auth_id, for hybrid (cloud + on-prem Orborus) setups
+func TestUnifiedMCPRunTarget(t *testing.T) {
+	for _, tool := range unifiedMCPTools() {
+		if tool.Name != "read" && tool.Name != "write" {
+			continue
+		}
+		for _, key := range []string{"environment", "auth_id", "arguments"} {
+			if _, ok := tool.InputSchema.Properties[key]; !ok {
+				t.Errorf("%s is missing %s", tool.Name, key)
+			}
+		}
+	}
+
+	// No environment = the org default, without a lookup
+	if env, reason := resolveUnifiedMCPEnvironment(context.Background(), "org", ""); env != "" || reason != "" {
+		t.Errorf("empty environment: got %q, %q", env, reason)
+	}
+}
+
+// ---- Cutting long text without splitting a character ----
+
+func TestTruncateUTF8(t *testing.T) {
+	if got := truncateUTF8("héllo", 2); got != "h" {
+		t.Fatalf("cut inside é should back up to 'h', got %q", got)
+	}
+	if got := truncateUTF8("abc", 10); got != "abc" {
+		t.Fatalf("short text should be unchanged, got %q", got)
+	}
+
+	// More bytes than the budget but fewer characters: this panicked with []rune(x)[:budget]
+	multibyte := strings.Repeat("é", 1500) + strings.Repeat("日本", 500)
+	for _, budget := range []int{1, 79, 2000, 2999} {
+		if got := truncateUTF8(multibyte, budget); !utf8.ValidString(got) || len(got) > budget {
+			t.Fatalf("budget %d: invalid or too long result (%d bytes)", budget, len(got))
+		}
+	}
+
+	if shrunk, ok := shrinkAgentHistoryValue(multibyte, 2000, 10, 0).(string); !ok || !utf8.ValidString(shrunk) {
+		t.Fatalf("history value shrink returned invalid text")
+	}
+	if shrunk := shrinkAgentHistoryText(multibyte, 2000); !utf8.ValidString(shrunk) {
+		t.Fatalf("history text shrink returned invalid text")
+	}
+	if got := catalogTruncate(strings.Repeat("日", 100), 100); !utf8.ValidString(got) {
+		t.Fatalf("catalogTruncate returned invalid text")
+	}
+}
+
+// ---- Failure JSON and steps without a tool ----
+
+func TestFailureJSONAndEmptyToolApproval(t *testing.T) {
+	tricky := `quote " backslash \ newline
+end`
+	for _, raw := range []string{
+		failureJSON(tricky),
+		builderApprovalRefusal(builderApproval{Covers: tricky}),
+		missingActionReason(tricky),
+	} {
+		parsed := ResultChecker{}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil || parsed.Success || !strings.Contains(parsed.Reason, tricky) {
+			t.Fatalf("not valid failure JSON keeping the reason: %s (%v)", raw, err)
+		}
+	}
+
+	// A step with no tool is not a builder step: it must not skip approval
+	if isBuilderAppTool("") || isBuilderAppTool("   ") {
+		t.Fatalf("empty tool treated as the builder")
+	}
+	step := AgentDecision{Tool: "", Action: "send_message", RunDetails: AgentDecisionRunDetails{Id: "d1"}}
+	kind, scope, covers := builderApprovalScope(step, "", "", "", nil, "")
+	if kind == "builder" || strings.Contains(covers, "  ") {
+		t.Fatalf("empty tool got kind %q, covers %q", kind, covers)
+	}
+	if mode, _ := decideBuilderApproval(nil, step, kind, scope); mode != "ask" {
+		t.Fatalf("empty tool step should ask, got %s", mode)
+	}
+
+	if _, found := resolveAgentDecisionApp(context.Background(), WorkflowExecution{}, User{}, "  "); found {
+		t.Fatalf("empty tool resolved to an app")
+	}
+}
+
+// ---- Tool name matching after the split into named checks ----
+
+func TestBuilderToolAndAppMatching(t *testing.T) {
+	for _, tool := range []string{"shuffle_workflows_builder", "Shuffle Apps", "app:" + workflowBuilderAppId + ":x", shuffleAppsAppId, appManagementAppId} {
+		if !isBuilderAppTool(tool) {
+			t.Errorf("%q should be a builder tool", tool)
+		}
+	}
+	if isBuilderAppTool("gmail") || isBuilderAppTool(shuffleIncidentsAppId) {
+		t.Errorf("third-party or record apps treated as builder tools")
+	}
+
+	app := WorkflowApp{ID: "abc123", Name: "Google Sheets"}
+	for _, tool := range []string{"google sheets", "ABC123", "google_sheets"} {
+		if !agentToolMatchesApp(tool, app) {
+			t.Errorf("%q should match %s", tool, app.Name)
+		}
+	}
+	if agentToolMatchesApp("google", app) {
+		t.Errorf("partial name matched")
+	}
+
+	if row := catalogAppRow(app, false, true); row.ConnectURL != "/apps/abc123" || !row.OrgApp || row.Ready {
+		t.Errorf("unexpected row: %+v", row)
+	}
+}
+
+// Safety: the spec's x-shuffle-safety, then the reviewed list, then the method. The path and the name only raise it.
+func TestCatalogSafety(t *testing.T) {
+	app := WorkflowApp{Name: "Some Tool"}
+	op := func(method, path, mark string) *catalogSpecOperation {
+		return &catalogSpecOperation{Method: method, Path: path, ShuffleSafety: mark}
+	}
+	cases := []struct {
+		name      string
+		operation *catalogSpecOperation
+		want      string
+		source    string
+	}{
+		{"get_list_alerts", op("GET", "/alerts", ""), "read", "http_method"},
+		{"delete_alert", op("DELETE", "/alerts/{id}", ""), "destructive", "http_method"},
+		{"patch_update_alert", op("PATCH", "/alerts/{id}", ""), "write", "http_method"},
+		// POST is a write unless the spec or the reviewed list says it's a read
+		{"post_search_events", op("POST", "/events/search", ""), "write", "http_method"},
+		{"post_search_events", op("POST", "/events/search", "read"), "read", "spec"},
+		// The spec mark wins over everything, including removal words
+		{"post_archive_report", op("POST", "/reports/archive", "write"), "write", "spec"},
+		{"get_list_alerts", op("GET", "/alerts", "destructive"), "destructive", "spec"},
+		// The path raises it even when the name sounds harmless
+		{"get_device_status", op("GET", "/devices/{id}/reboot", ""), "write", "path"},
+		{"post_update_page", op("POST", "/pages/{id}/archive", ""), "write", "http_method"},
+		{"post_update_page", op("POST", "/pages/{id}/delete", ""), "destructive", "path"},
+		{"post_send_items", op("POST", "/queue/purge", ""), "destructive", "path"},
+		// So does the name
+		{"patch_archive_a_page", op("PATCH", "/v1/pages/{id}_shuffle_replace_0", ""), "destructive", "name"},
+		{"get_unlock_user", op("GET", "/users/{id}", ""), "write", "name"},
+		{"post_revoke_query_token", op("POST", "/tokens/{id}", ""), "destructive", "name"},
+		// Codegen's duplicate-path marker isn't a "replace" in the URL
+		{"get_retrieve_a_page", op("GET", "/v1/pages/{id}_shuffle_replace_0", ""), "read", "http_method"},
+		// Whole words only: settings isn't set, runs isn't run, deleted isn't delete
+		{"get_list_runs", op("GET", "/workflows/{id}/runs", ""), "read", "http_method"},
+		{"get_settings", op("GET", "/settings", ""), "read", "http_method"},
+		{"get_deleted_items", op("GET", "/items/deleted", ""), "read", "http_method"},
+		// Nouns that look like verbs don't count: only the label's first word and the path's last fixed segment do
+		{"get_retrieve_a_block", op("GET", "/v1/blocks/{id}", ""), "read", "http_method"},
+		{"get_retrieve_block_children", op("GET", "/v1/blocks/{id}/children", ""), "read", "http_method"},
+		{"post_create_archive", op("POST", "/v2/archives", ""), "write", "http_method"},
+		{"get_list_merge_requests", op("GET", "/projects/{id}/merge_requests", ""), "read", "http_method"},
+		{"get_list_trash", op("GET", "/drive/trash", ""), "read", "http_method"},
+		// RPC-style paths carry the verb in the last segment
+		{"post_by_query", op("POST", "/{index}/_delete_by_query", ""), "destructive", "path"},
+		{"post_message", op("POST", "/api/chat.delete", ""), "destructive", "path"},
+		// No matching operation: nothing says it's a read
+		{"search_things", nil, "write", "unknown_method"},
+	}
+	for _, c := range cases {
+		got, source := catalogSafety(app, WorkflowAppAction{Name: c.name}, c.operation)
+		if got != c.want || source != c.source {
+			path := ""
+			if c.operation != nil {
+				path = c.operation.Method + " " + c.operation.Path
+			}
+			t.Errorf("%s (%s): got %s/%s, want %s/%s", c.name, path, got, source, c.want, c.source)
+		}
+	}
+
+	// The label is the spec author's summary; its first word is the verb
+	if got, _ := catalogSafety(app, WorkflowAppAction{Name: "get_merge_request", Label: "Get merge request"}, op("GET", "/projects/{id}/merge_requests/{iid}", "")); got != "read" {
+		t.Errorf("Get merge request is a read, got %s", got)
+	}
+	if got, _ := catalogSafety(app, WorkflowAppAction{Name: "patch_page", Label: "Archive a page"}, op("PATCH", "/v1/pages/{id}", "")); got != "destructive" {
+		t.Errorf("Archive a page is destructive, got %s", got)
+	}
+
+	// The reviewed list beats the method, but not the spec mark
+	notion := WorkflowApp{Name: "Notion"}
+	if got, source := catalogSafety(notion, WorkflowAppAction{Name: "post_search"}, op("POST", "/v1/search", "")); got != "read" || source != "reviewed" {
+		t.Errorf("reviewed Notion search: got %s/%s", got, source)
+	}
+
+	// x-shuffle-safety is read from the spec
+	operations := parseCatalogSpec(`{"paths":{"/x":{"post":{"summary":"Compare","x-shuffle-safety":"read"},"get":{"summary":"Get"}}}}`)
+	for _, operation := range operations {
+		want := map[string]string{"POST": "read", "GET": ""}[operation.Method]
+		if operation.ShuffleSafety != want {
+			t.Errorf("%s /x: x-shuffle-safety %q, want %q", operation.Method, operation.ShuffleSafety, want)
+		}
+	}
+}
+
+// Updates through /api/v2/{category}/{key} change only the fields sent
+func TestMergeStoredRecord(t *testing.T) {
+	stored := `{"title":"Phish","status":"New","activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"x","tags":["a"]}}`
+	cases := []struct{ name, body, want string }{
+		{"partial update keeps the rest", `{"status":"Resolved"}`,
+			`{"activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"x","tags":["a"]},"status":"Resolved","title":"Phish"}`},
+		{"keyed list item is added", `{"activity":[{"id":"a2","text":"note"}]}`,
+			`{"activity":[{"id":"a1","text":"opened"},{"id":"a2","text":"note"}],"meta":{"owner":"x","tags":["a"]},"status":"New","title":"Phish"}`},
+		{"nested object merges", `{"meta":{"owner":"y"}}`,
+			`{"activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"y","tags":["a"]},"status":"New","title":"Phish"}`},
+		{"datastore key/value form is saved as sent", `{"key":"k","value":"v"}`, `{"key":"k","value":"v"}`},
+		{"non-object body is saved as sent", `"plain"`, `"plain"`},
+	}
+	for _, c := range cases {
+		got := string(mergeStoredRecord(stored, []byte(c.body)))
+		var gotJSON, wantJSON interface{}
+		json.Unmarshal([]byte(got), &gotJSON)
+		json.Unmarshal([]byte(c.want), &wantJSON)
+		if !reflect.DeepEqual(gotJSON, wantJSON) {
+			t.Errorf("%s:\n got  %s\n want %s", c.name, got, c.want)
+		}
+	}
+	if got := string(mergeStoredRecord(`not json`, []byte(`{"status":"x"}`))); got != `{"status":"x"}` {
+		t.Errorf("a stored value that isn't an object must be replaced, got %s", got)
+	}
+}
+
+// Shuffle's own apps are ready with no saved auth; other apps that need auth are not
+func TestCatalogReadinessInternalApps(t *testing.T) {
+	cacheEnabled := project.CacheDb
+	project.CacheDb = true
+	defer func() { project.CacheDb = cacheEnabled }()
+
+	orgId := "catalog_readiness_release_tests"
+	if err := SetCache(context.Background(), "workflowappauth_"+orgId, []byte(`[]`), 60); err != nil {
+		t.Fatalf("failed seeding auths: %s", err)
+	}
+
+	apps := []WorkflowApp{}
+	for appId := range internalAgentApps {
+		apps = append(apps, WorkflowApp{ID: appId, Authentication: Authentication{Required: true}})
+	}
+	others := map[string]bool{"gmail_test_id": true, "no_auth_test_id": false, appManagementAppId: true}
+	for appId, required := range others {
+		apps = append(apps, WorkflowApp{ID: appId, Authentication: Authentication{Required: required}})
+	}
+
+	ready := getCatalogReadiness(context.Background(), orgId, apps)
+	for appId := range internalAgentApps {
+		if !ready[appId] {
+			t.Errorf("internal app %s should be ready", appId)
+		}
+	}
+	for appId, required := range others {
+		if ready[appId] == required {
+			t.Errorf("app %s: ready=%v with auth required=%v", appId, ready[appId], required)
+		}
+	}
+}
+
+// ---- Response structs keep the JSON the map versions sent ----
+
+func TestResponseStructsKeepJSONKeys(t *testing.T) {
+	check := func(name string, value interface{}, want string) {
+		t.Helper()
+		got, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("%s: %s", name, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s:\n got  %s\n want %s", name, got, want)
+		}
+	}
+
+	// Unified MCP read/write
+	check("mcp needs confirm", unifiedMCPResult{Reason: "r", NeedsConfirm: true, App: "Gmail", Action: "send", Safety: "write"},
+		`{"success":false,"reason":"r","needs_confirm":true,"app":"Gmail","action":"send","safety":"write"}`)
+	check("mcp json result", unifiedMCPResult{Success: true, App: "Gmail", Action: "list", Result: json.RawMessage(`{"a":1}`)},
+		`{"success":true,"app":"Gmail","action":"list","result":{"a":1}}`)
+	check("mcp text result", unifiedMCPResult{Success: true, App: "x", Action: "y", Result: jsonString(`plain "text"`)},
+		`{"success":true,"app":"x","action":"y","result":"plain \"text\""}`)
+	if !isUnifiedMCPError(unifiedMCPResult{Reason: "r"}) || isUnifiedMCPError(unifiedMCPResult{NeedsConfirm: true}) {
+		t.Errorf("isUnifiedMCPError: a failure must be an error, a confirm question must not")
+	}
+	if !isUnifiedMCPError(map[string]interface{}{"success": false}) || isUnifiedMCPError(map[string]interface{}{"success": true}) {
+		t.Errorf("isUnifiedMCPError: wrapped internal results")
+	}
+
+
+	// Skill file: references only for the skill itself, null when it ships none
+	check("skill file", agentSkillResourceResponse{Success: true, Skill: "s", Path: "references/a.md", Content: "c", Next: "n"},
+		`{"success":true,"skill":"s","path":"references/a.md","content":"c","next":"n"}`)
+	var noFiles []string
+	check("skill itself", agentSkillResourceResponse{Success: true, Skill: "s", Path: "SKILL.md", Content: "c", References: &noFiles, Next: "n"},
+		`{"success":true,"skill":"s","path":"SKILL.md","content":"c","references":null,"next":"n"}`)
+
+	check("get_action ready", appActionResponse{Success: true, Ready: true, Entry: CatalogActionEntry{Action: "a", Params: []CatalogActionParam{}}},
+		`{"success":true,"entry":{"app_id":"","app":"","action":"a","params":[],"safety":"","safety_source":"","approval_mode":""},"ready":true}`)
+	check("org without details", minimalOrg{Id: "o1", Active: true}, `{"id":"o1","active":true}`)
+
+	// Vertex Claude stream chunks, as the openai client reads them
+	check("text chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{{Delta: openAIStreamDelta{Content: "hi"}}}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}`)
+	check("finish chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{{FinishReason: "stop"}}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+	check("usage chunk", openAIStreamChunk{Object: "chat.completion.chunk", Model: "m", Choices: []openAIStreamChoice{}, Usage: &openAIStreamUsage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}},
+		`{"object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
+
+	_, body, err := openaiToAnthropicBody([]byte(`{"model":"anthropic/claude-x","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"}]}`))
+	if err != nil || string(body) != `{"anthropic_version":"vertex-2023-10-16","max_tokens":16000,"messages":[{"role":"user","content":"u"}],"stream":true,"system":"s"}` {
+		t.Errorf("anthropic body: %s (%v)", body, err)
 	}
 }

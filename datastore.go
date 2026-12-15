@@ -109,6 +109,15 @@ func HandleDatastorePostRedirect(resp http.ResponseWriter, request *http.Request
 		return
 	}
 
+	// Only the fields sent change: {"status": "resolved"} must not wipe the rest of the incident
+	stored, err := GetDatastoreKey(ctx, parsedKey, category)
+	if (err != nil || stored == nil || len(stored.Value) == 0) && category == "shuffle-security_vulns" {
+		stored, err = GetDatastoreKey(ctx, parsedKey, "shuffle-security_vulnerabilities")
+	}
+	if err == nil && stored != nil {
+		body = mergeStoredRecord(stored.Value, body)
+	}
+
 	newRequest := request.Clone(context.Background())
 	newRequest.Method = "POST"
 	newRequest.URL.Path = fmt.Sprintf("/api/v2/datastore/%s/%s", category, key)
@@ -2574,4 +2583,50 @@ func handleRunDatastoreAutomation(ctx context.Context, cacheData CacheKeyData, a
 	}
 
 	return nil
+}
+
+// Sends a request to another route of this backend as the same caller
+func forwardInternalRequest(request *http.Request, method, path, contentType string, body []byte) (int, []byte) {
+	if InternalRouter == nil {
+		return 500, []byte(`{"success": false, "reason": "Internal router not ready"}`)
+	}
+
+	internal := httptest.NewRequest(method, path, bytes.NewReader(body))
+	for _, header := range []string{"Authorization", "Cookie", "Org-Id", "Agent-Execution-Id"} {
+		if value := request.Header.Get(header); len(value) > 0 {
+			internal.Header.Set(header, value)
+		}
+	}
+	internal.Header.Set("Content-Type", contentType)
+
+	recorder := httptest.NewRecorder()
+	InternalRouter.ServeHTTP(recorder, internal)
+	return recorder.Code, recorder.Body.Bytes()
+}
+
+// A partial update merged into the stored record: objects merge, lists of objects with an id merge by id,
+// anything else is replaced. A body that isn't a JSON object, or is the datastore's own {"key", "value"}
+// form, is saved as sent.
+func mergeStoredRecord(storedValue string, body []byte) []byte {
+	changes := map[string]interface{}{}
+	if json.Unmarshal(body, &changes) != nil || len(changes) == 0 {
+		return body
+	}
+	_, hasKey := changes["key"]
+	_, hasValue := changes["value"]
+	if hasKey && hasValue {
+		return body
+	}
+
+	existing := map[string]interface{}{}
+	if json.Unmarshal([]byte(storedValue), &existing) != nil || len(existing) == 0 {
+		return body
+	}
+
+	merged, err := json.Marshal(mergeJSON(existing, changes))
+	if err != nil {
+		log.Printf("[WARNING] Failed merging a datastore update into the stored record: %s", err)
+		return body
+	}
+	return merged
 }

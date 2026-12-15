@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/ioutil"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -2325,4 +2326,60 @@ func GetStorageClient(ctx context.Context, projectID string) (storage.Client, er
 	}
 
 	return *client, nil
+}
+
+// ---- Text files in one call (agents and MCP) ----
+
+// POST /api/v1/files/text {"filename", "content", "namespace"}: creates the file and uploads its content
+// through the create and upload routes, so their permission checks and size limits apply as usual.
+func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
+	if HandleCors(resp, request) {
+		return
+	}
+	if _, err := HandleApiAuthentication(resp, request); err != nil {
+		writeJSONReason(resp, 401, "Authentication failed")
+		return
+	}
+
+	input := textFileRequest{}
+	body, _ := ioutil.ReadAll(request.Body)
+	if json.Unmarshal(body, &input) != nil || len(strings.TrimSpace(input.Filename)) == 0 {
+		writeJSONReason(resp, 400, `Send {"filename": "...", "content": "...", "namespace": "optional"}`)
+		return
+	}
+
+	createBody, _ := json.Marshal(map[string]string{"filename": strings.TrimSpace(input.Filename), "namespace": strings.TrimSpace(input.Namespace), "workflow_id": "global"})
+	code, createResp := forwardInternalRequest(request, "POST", "/api/v1/files/create", "application/json", createBody)
+	created := createdFileResponse{}
+	if err := json.Unmarshal(createResp, &created); err != nil {
+		log.Printf("[WARNING] Unexpected response creating text file %s: %s", input.Filename, err)
+	}
+	if code >= 300 || !created.Success || len(created.Id) == 0 {
+		writeJSONBody(resp, code, createResp)
+		return
+	}
+
+	upload := bytes.Buffer{}
+	writer := multipart.NewWriter(&upload)
+	part, err := writer.CreateFormFile("shuffle_file", strings.TrimSpace(input.Filename))
+	if err != nil {
+		log.Printf("[ERROR] Failed creating upload form for text file %s: %s", created.Id, err)
+		writeJSONReason(resp, 500, "Failed preparing the file upload")
+		return
+	}
+	part.Write([]byte(input.Content))
+	writer.Close()
+
+	code, uploadResp := forwardInternalRequest(request, "POST", fmt.Sprintf("/api/v1/files/%s/upload", created.Id), writer.FormDataContentType(), upload.Bytes())
+	if code >= 300 {
+		writeJSONBody(resp, code, uploadResp)
+		return
+	}
+
+	writeJSON(resp, 200, textFileResponse{
+		Success:  true,
+		FileId:   created.Id,
+		Filename: input.Filename,
+		Size:     len(input.Content),
+	})
 }
