@@ -6516,3 +6516,85 @@ type NotificationRequest struct {
 	// General / FYI specific fields
 	ReferenceURL string `json:"reference_url,omitempty"`
 }
+
+// ---- Agent approvals ----
+
+// What to do with an agent step, and the scope and text the user sees when it is held
+type builderApproval struct {
+	Mode   string // "run", "ask" or "refuse"
+	Scope  string
+	Covers string
+}
+
+// A get_action result as stored on an earlier step, for which apps the chat already looked up
+type getActionRunResult struct {
+	Body struct {
+		Entry CatalogActionEntry `json:"entry"`
+		Ready bool               `json:"ready"`
+	} `json:"body"`
+}
+
+// ---- Claude on Vertex AI (AI_MODEL=anthropic/<model>), see vertexAnthropicTransport in ai.go ----
+
+type vertexAnthropicTransport struct{}
+
+// Anthropic Messages API request, as Vertex's :streamRawPredict takes it
+type anthropicMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type anthropicRequest struct {
+	AnthropicVersion string             `json:"anthropic_version"`
+	MaxTokens        int                `json:"max_tokens"`
+	Messages         []anthropicMessage `json:"messages"`
+	Stream           bool               `json:"stream"`
+	System           string             `json:"system,omitempty"`
+	Temperature      *float32           `json:"temperature,omitempty"`
+}
+
+// The OpenAI streaming chunk the openai client reads
+type openAIStreamDelta struct {
+	Content string `json:"content,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int               `json:"index"`
+	Delta        openAIStreamDelta `json:"delta"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
+type openAIStreamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+type openAIStreamChunk struct {
+	Object  string               `json:"object"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
+}
+
+// ---- Text files in one call (agents and MCP), see HandleCreateTextFile in files.go ----
+
+// POST /api/v1/files/text
+type textFileRequest struct {
+	Filename  string `json:"filename"`
+	Content   string `json:"content"`
+	Namespace string `json:"namespace"`
+}
+
+type textFileResponse struct {
+	Success  bool   `json:"success"`
+	FileId   string `json:"file_id"`
+	Filename string `json:"filename"`
+	Size     int    `json:"size"`
+}
+
+// The /api/v1/files/create response
+type createdFileResponse struct {
+	Success bool   `json:"success"`
+	Id      string `json:"id"`
+}

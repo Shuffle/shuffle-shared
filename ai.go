@@ -8459,12 +8459,6 @@ You MUST use this exact workflow_id in every single put_agent_update operation. 
 //   exact:       unknown action, exact parameters
 // A denied scope is refused for the rest of the chat. A scope whose last attempt timed out asks again.
 
-type builderApproval struct {
-	Mode   string // "run", "ask" or "refuse"
-	Scope  string
-	Covers string
-}
-
 func isBuilderAppTool(tool string) bool {
 	lowerTool := strings.ToLower(tool)
 	normalizedTool := normalizeAgentToolName(tool)
@@ -8606,32 +8600,42 @@ func builderApprovalScope(decision AgentDecision, appKey, appName, authId string
 		if !strings.Contains(strings.ToLower(decision.Action), "run_workflow") {
 			return "builder", "", ""
 		}
-		return "run", "run:" + runFingerprint, "Running this workflow. It runs again without asking while its steps that change data stay the same."
+		scope = "run:" + runFingerprint
+		covers = "Running this workflow. It runs again without asking while its steps that change data stay the same."
+		return "run", scope, covers
 	}
 
 	if isPythonApprovalStep(decision.Tool, decision.Action) {
-		return "code", "code:" + shortApprovalHash(approvalFieldValue(decision.Fields, "code")), "Running this Python code. Any change to the code asks again."
+		scope = "code:" + shortApprovalHash(approvalFieldValue(decision.Fields, "code"))
+		covers = "Running this Python code. Any change to the code asks again."
+		return "code", scope, covers
 	}
 
 	if normalizeAgentToolName(decision.Tool) == "http" {
 		method := strings.ToUpper(strings.TrimSpace(decision.Action))
 		url := approvalFieldValue(decision.Fields, "url")
-		return "http", "http:" + method + ":" + url, fmt.Sprintf("%s %s for the rest of this chat.", method, url)
+		scope = "http:" + method + ":" + url
+		covers = fmt.Sprintf("%s %s for the rest of this chat.", method, url)
+		return "http", scope, covers
 	}
 
-	// Shuffle's own apps: writes run, deletes ask
+	// Shuffle's own apps: writes run, deletes ask. entry is nil when the action isn't in the catalog.
 	if isInternalAgentApp(appKey, decision.Tool) && (entry == nil || entry.Safety != "destructive") {
 		return "builder", "", ""
 	}
 
 	account := appKey + "|" + authId
+
+	// Not in the catalog: nothing is known about the action, so only this exact call is covered
 	if entry == nil {
 		if len(strings.TrimSpace(appName)) == 0 {
 			appName = "(app picked by Shuffle)"
 		}
 		allFields, _ := json.Marshal(approvalTargets(decision.Fields))
 		body := approvalFieldValue(decision.Fields, "body")
-		return "exact", "exact:" + account + "|" + strings.ToLower(decision.Action) + "|" + shortApprovalHash(string(allFields)+body), fmt.Sprintf("This exact %s %s call.", appName, decision.Action)
+		scope = "exact:" + account + "|" + strings.ToLower(decision.Action) + "|" + shortApprovalHash(string(allFields)+body)
+		covers = fmt.Sprintf("This exact %s %s call.", appName, decision.Action)
+		return "exact", scope, covers
 	}
 
 	label := entry.Label
@@ -8641,15 +8645,20 @@ func builderApprovalScope(decision AgentDecision, appKey, appName, authId string
 
 	switch entry.Safety {
 	case "read":
-		return "read", "read:" + account, fmt.Sprintf("Reading your %s data for the rest of this chat.", appName)
+		scope = "read:" + account
+		covers = fmt.Sprintf("Reading your %s data for the rest of this chat.", appName)
+		return "read", scope, covers
 	case "destructive":
-		return "destructive", "destructive:" + decision.RunDetails.Id, fmt.Sprintf("%s: %s, this one call only. Deleting always asks.", appName, label)
+		scope = "destructive:" + decision.RunDetails.Id
+		covers = fmt.Sprintf("%s: %s, this one call only. Deleting always asks.", appName, label)
+		return "destructive", scope, covers
 	}
 
 	targets := approvalTargets(decision.Fields)
 	targetKey, _ := json.Marshal(targets)
-	return "write", "write:" + account + "|" + strings.ToLower(entry.Action) + "|" + shortApprovalHash(string(targetKey)),
-		fmt.Sprintf("%s: %s to %s, for the rest of this chat. Also covers reading %s.", appName, label, readableApprovalTargets(targets), appName)
+	scope = "write:" + account + "|" + strings.ToLower(entry.Action) + "|" + shortApprovalHash(string(targetKey))
+	covers = fmt.Sprintf("%s: %s to %s, for the rest of this chat. Also covers reading %s.", appName, label, readableApprovalTargets(targets), appName)
+	return "write", scope, covers
 }
 
 var approvalTimeoutPattern = regexp.MustCompile(`(?i)no result came back|due to 5 minute timeout|context deadline exceeded|client\.timeout`)
@@ -8740,7 +8749,15 @@ func builderRunFingerprint(ctx context.Context, execution WorkflowExecution, dec
 		if safety == "read" {
 			continue
 		}
-		parts = append(parts, strings.Join([]string{safety, strings.ToLower(action.AppName), strings.ToLower(action.Name), action.AuthenticationId, strings.Join(approvalTargets(params), ";")}, "|"))
+		// One line per node that changes data: what it does, with which app login and to which targets
+		part := []string{
+			safety,
+			strings.ToLower(action.AppName),
+			strings.ToLower(action.Name),
+			action.AuthenticationId,
+			strings.Join(approvalTargets(params), ";"),
+		}
+		parts = append(parts, strings.Join(part, "|"))
 	}
 
 	sort.Strings(parts)
@@ -11992,8 +12009,9 @@ data_filter:
 			}
 
 			// The backend decides from the step's scope, never the model (see Builder approvals).
-			// A refused step is failed with a reason in RunAgentDecisionAction.
-			if decision.Category == "singul" && len(decision.Action) > 0 {
+			// A refused step is failed with a reason in RunAgentDecisionAction. The category comes from the
+			// action, as in RunAgentDecisionAction, so a model-set category can't skip the check.
+			if expected == "singul" && len(decision.Action) > 0 {
 				approval := evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)
 				decision.ApprovalRequired = approval.Mode == "ask"
 				decision.RunDetails.ApprovalScope = approval.Scope
@@ -18532,48 +18550,8 @@ func ValidateURLandModel(aiRequestUrl string, currentModel string) (string, stri
 // native Anthropic endpoint (:streamRawPredict, Messages API), not the OpenAI-compatible
 // endpoints/openapi one, so this transport rewrites chat/completions requests and translates
 // the SSE stream back. Enabled by AI_MODEL=anthropic/<model> (e.g. anthropic/claude-haiku-5-5).
-// Text only (no tool calls or images), which is all RunAiQuery sends.
-
-type vertexAnthropicTransport struct{}
-
-// Anthropic Messages API request, as Vertex's :streamRawPredict takes it
-type anthropicMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type anthropicRequest struct {
-	AnthropicVersion string             `json:"anthropic_version"`
-	MaxTokens        int                `json:"max_tokens"`
-	Messages         []anthropicMessage `json:"messages"`
-	Stream           bool               `json:"stream"`
-	System           string             `json:"system,omitempty"`
-	Temperature      *float32           `json:"temperature,omitempty"`
-}
-
-// The OpenAI streaming chunk the openai client reads
-type openAIStreamDelta struct {
-	Content string `json:"content,omitempty"`
-}
-
-type openAIStreamChoice struct {
-	Index        int               `json:"index"`
-	Delta        openAIStreamDelta `json:"delta"`
-	FinishReason string            `json:"finish_reason,omitempty"`
-}
-
-type openAIStreamUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}
-
-type openAIStreamChunk struct {
-	Object  string               `json:"object"`
-	Model   string               `json:"model"`
-	Choices []openAIStreamChoice `json:"choices"`
-	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
-}
+// Text only (no tool calls or images), which is all RunAiQuery sends. The transport and its request
+// and stream types are in structs.go.
 
 // The same transport (and 90s response header timeout) as every other AI call
 func vertexBaseTransport() http.RoundTripper {

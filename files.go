@@ -2330,12 +2330,6 @@ func GetStorageClient(ctx context.Context, projectID string) (storage.Client, er
 
 // ---- Text files in one call (agents and MCP) ----
 
-type textFileResponse struct {
-	Success  bool   `json:"success"`
-	FileId   string `json:"file_id"`
-	Filename string `json:"filename"`
-	Size     int    `json:"size"`
-}
 // POST /api/v1/files/text {"filename", "content", "namespace"}: creates the file and uploads its content
 // through the create and upload routes, so their permission checks and size limits apply as usual.
 func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
@@ -2347,11 +2341,7 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 		return
 	}
 
-	input := struct {
-		Filename  string `json:"filename"`
-		Content   string `json:"content"`
-		Namespace string `json:"namespace"`
-	}{}
+	input := textFileRequest{}
 	body, _ := ioutil.ReadAll(request.Body)
 	if json.Unmarshal(body, &input) != nil || len(strings.TrimSpace(input.Filename)) == 0 {
 		writeJSONReason(resp, 400, `Send {"filename": "...", "content": "...", "namespace": "optional"}`)
@@ -2360,10 +2350,7 @@ func HandleCreateTextFile(resp http.ResponseWriter, request *http.Request) {
 
 	createBody, _ := json.Marshal(map[string]string{"filename": strings.TrimSpace(input.Filename), "namespace": strings.TrimSpace(input.Namespace), "workflow_id": "global"})
 	code, createResp := forwardInternalRequest(request, "POST", "/api/v1/files/create", "application/json", createBody)
-	created := struct {
-		Success bool   `json:"success"`
-		Id      string `json:"id"`
-	}{}
+	created := createdFileResponse{}
 	if err := json.Unmarshal(createResp, &created); err != nil {
 		log.Printf("[WARNING] Unexpected response creating text file %s: %s", input.Filename, err)
 	}

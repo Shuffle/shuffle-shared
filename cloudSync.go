@@ -3176,12 +3176,7 @@ func getBuilderLookupReadyApps(decisions []AgentDecision) []AppActionResponse {
 			}
 
 		case action == "getaction" || action == "getappaction":
-			wrapped := struct {
-				Body struct {
-					Entry CatalogActionEntry `json:"entry"`
-					Ready bool               `json:"ready"`
-				} `json:"body"`
-			}{}
+			wrapped := getActionRunResult{}
 			if json.Unmarshal([]byte(previous.RunDetails.RawResponse), &wrapped) == nil && wrapped.Body.Ready {
 				add(AppActionResponse{AppName: wrapped.Body.Entry.AppName, AppID: wrapped.Body.Entry.AppID, Authenticated: true, AuthenticationRequired: true})
 			}
