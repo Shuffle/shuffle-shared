@@ -3293,7 +3293,9 @@ func RunAgentDecisionAction(execution WorkflowExecution, agentOutput AgentOutput
 			}
 		}
 
-		// Covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go
+		// Covers decisions started from handleAgentDecisionStreamResult, which skip the check in ai.go.
+		// The category comes from the action, never the model: "category": "api" must not skip approval.
+		decision.Category = expectedCategory(strings.ToLower(strings.TrimSpace(decision.Action)))
 		approval := builderApproval{Mode: "run"}
 		if toolAllowed && decision.Category == "singul" && len(decision.Action) > 0 {
 			approval = evaluateAgentApproval(ctx, execution, agentOutput.Decisions, decision, agentOutput.AllowedActions)

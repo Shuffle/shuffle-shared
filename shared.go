@@ -12635,13 +12635,15 @@ func resetDuplicatedWorkflow(workflow *Workflow) {
 
 		trigger.ID = newId
 		trigger.Status = "uninitialized"
-		for paramIndex, param := range trigger.Parameters {
-			trigger.Parameters[paramIndex].Value = strings.ReplaceAll(param.Value, oldId, newId)
-		}
 		workflow.Triggers[triggerIndex] = trigger
 
+		// ReplaceAll with an empty old id would put newId between every character
 		if len(oldId) == 0 {
 			continue
+		}
+
+		for paramIndex, param := range trigger.Parameters {
+			trigger.Parameters[paramIndex].Value = strings.ReplaceAll(param.Value, oldId, newId)
 		}
 
 		for branchIndex, branch := range workflow.Branches {

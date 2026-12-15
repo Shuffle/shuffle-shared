@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"reflect"
+	"errors"
 	"fmt"
 	"github.com/frikky/kin-openapi/openapi3"
 	cache "github.com/patrickmn/go-cache"
@@ -5094,6 +5095,80 @@ func TestResetDuplicatedWorkflow(t *testing.T) {
 	}
 	if len(workflow.ChildWorkflowIds) != 0 || len(workflow.SuborgDistribution) != 0 {
 		t.Fatalf("suborg links copied: %+v %+v", workflow.ChildWorkflowIds, workflow.SuborgDistribution)
+	}
+
+	// A trigger without an id gets one, and its parameters are left as they were
+	noId := &Workflow{Triggers: []Trigger{{Parameters: []WorkflowAppActionParameter{{Name: "cron", Value: "*/5 * * * *"}}}}}
+	resetDuplicatedWorkflow(noId)
+	if value := noId.Triggers[0].Parameters[0].Value; value != "*/5 * * * *" || len(noId.Triggers[0].ID) != 36 {
+		t.Fatalf("id-less trigger corrupted: id %q, cron %q", noId.Triggers[0].ID, value)
+	}
+}
+
+// ---- Vertex Claude stream: an interrupted stream fails instead of ending as a short reply ----
+
+type failingReader struct{ data *strings.Reader }
+
+func (r failingReader) Read(p []byte) (int, error) {
+	if r.data.Len() == 0 {
+		return 0, errors.New("connection reset")
+	}
+	return r.data.Read(p)
+}
+func (failingReader) Close() error { return nil }
+
+func TestAnthropicSSEToOpenAIEnd(t *testing.T) {
+	start := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n" +
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n"
+	end := "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	run := func(src io.ReadCloser) (string, error) {
+		pr, pw := io.Pipe()
+		go anthropicSSEToOpenAI(src, pw, "claude")
+		out, err := io.ReadAll(pr)
+		return string(out), err
+	}
+
+	out, err := run(io.NopCloser(strings.NewReader(start + end)))
+	if err != nil || !strings.HasSuffix(out, "data: [DONE]\n\n") || !strings.Contains(out, `"content":"Hel"`) {
+		t.Fatalf("complete stream: err %v, out %q", err, out)
+	}
+
+	out, err = run(io.NopCloser(strings.NewReader(start)))
+	if err == nil || strings.Contains(out, "[DONE]") {
+		t.Fatalf("stream without message_stop must fail: err %v, out %q", err, out)
+	}
+
+	out, err = run(failingReader{strings.NewReader(start)})
+	if err == nil || !strings.Contains(err.Error(), "connection reset") || strings.Contains(out, "[DONE]") {
+		t.Fatalf("interrupted stream must fail: err %v, out %q", err, out)
+	}
+
+	saved := aiTransport
+	defer func() { aiTransport = saved }()
+	aiTransport = &http.Transport{ResponseHeaderTimeout: 90 * time.Second}
+	if vertexBaseTransport() != aiTransport {
+		t.Fatalf("vertex calls must use aiTransport and its timeout")
+	}
+}
+
+// ---- Approval: the model can't pick decision ids ----
+
+func TestStripModelApprovalsClearsIds(t *testing.T) {
+	decisions := stripModelApprovals([]AgentDecision{{
+		Action: "delete_file",
+		Fields: []Valuereplace{{Key: "approve", Value: "yes"}, {Key: "id", Value: "f1"}},
+		RunDetails: AgentDecisionRunDetails{Id: "approved-delete", ApprovalScope: "destructive:approved-delete", ApprovalCovers: "x"},
+	}})
+	got := decisions[0]
+	if got.RunDetails.Id != "" || got.RunDetails.ApprovalScope != "" || got.RunDetails.ApprovalCovers != "" || len(got.Fields) != 1 || got.Fields[0].Key != "id" {
+		t.Fatalf("model-set approval data kept: %+v", got)
+	}
+	for action, want := range map[string]string{"send_email": "singul", "ask": "standalone", "finish": "finish"} {
+		if got := expectedCategory(action); got != want {
+			t.Errorf("expectedCategory(%s) = %s, want %s", action, got, want)
+		}
 	}
 }
 

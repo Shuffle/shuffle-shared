@@ -1890,6 +1890,8 @@ func stripModelApprovals(decisions []AgentDecision) []AgentDecision {
 		decisions[i].Fields = fields
 		decisions[i].RunDetails.ApprovalScope = ""
 		decisions[i].RunDetails.ApprovalCovers = ""
+		// The backend assigns ids: a reused one would match an approved delete's scope or an earlier run
+		decisions[i].RunDetails.Id = ""
 	}
 	return decisions
 }
@@ -18573,13 +18575,21 @@ type openAIStreamChunk struct {
 	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
 }
 
+// The same transport (and 90s response header timeout) as every other AI call
+func vertexBaseTransport() http.RoundTripper {
+	if aiTransport != nil {
+		return aiTransport
+	}
+	return http.DefaultTransport
+}
+
 func isVertexAnthropic(model, url string) bool {
 	return strings.HasPrefix(model, "anthropic/") && strings.Contains(url, "googleapis.com")
 }
 
 func (vertexAnthropicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !strings.HasSuffix(req.URL.Path, "/endpoints/openapi/chat/completions") || req.Body == nil {
-		return http.DefaultTransport.RoundTrip(req)
+		return vertexBaseTransport().RoundTrip(req)
 	}
 
 	in, err := io.ReadAll(req.Body)
@@ -18599,7 +18609,7 @@ func (vertexAnthropicTransport) RoundTrip(req *http.Request) (*http.Response, er
 	newReq.ContentLength = int64(len(body))
 	newReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultTransport.RoundTrip(newReq)
+	resp, err := vertexBaseTransport().RoundTrip(newReq)
 	if err != nil || resp.StatusCode >= 300 {
 		return resp, err
 	}
@@ -18705,6 +18715,7 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 	}
 
 	inputTokens, outputTokens := 0, 0
+	stopped := false
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
@@ -18750,10 +18761,22 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 				finish = "length"
 			}
 			write(openAIStreamChunk{Choices: []openAIStreamChoice{{Index: 0, FinishReason: finish}}})
+		case "message_stop":
+			stopped = true
 		case "error":
 			dst.CloseWithError(fmt.Errorf("vertex anthropic stream error: %s", ev.Error.Message))
 			return
 		}
+	}
+
+	// A dropped connection must fail the call, not end it as a short reply that looks complete
+	if err := scanner.Err(); err != nil {
+		dst.CloseWithError(fmt.Errorf("vertex anthropic stream interrupted: %w", err))
+		return
+	}
+	if !stopped {
+		dst.CloseWithError(fmt.Errorf("vertex anthropic stream ended before message_stop"))
+		return
 	}
 
 	write(openAIStreamChunk{
@@ -18765,5 +18788,5 @@ func anthropicSSEToOpenAI(src io.ReadCloser, dst *io.PipeWriter, model string) {
 		},
 	})
 	fmt.Fprint(dst, "data: [DONE]\n\n")
-	dst.CloseWithError(scanner.Err())
+	dst.Close()
 }
