@@ -39437,10 +39437,8 @@ var catalogPlaceholderValues = map[string]string{
 
 // Reviewed safety, keyed by app:action (both lowercased alphanumerics). Wins over method/name guesses.
 var catalogReviewedSafety = map[string]string{
-	"notion:postsearch":           "read",
-	"notion:postfilteradatabase":  "read",
-	"notion:postqueryadatabase":   "read",
-	"notion:postretrievecomments": "read",
+	"notion:postsearch":          "read",
+	"notion:postfilteradatabase": "read",
 }
 
 var catalogPlaceholderPattern = regexp.MustCompile(`^\s*(\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}|<[^>]+>|\$\{?([A-Za-z0-9_]+)\}?)\s*$`)
@@ -39543,6 +39541,8 @@ type catalogSpecOperation struct {
 	Summary     string `json:"summary"`
 	OperationId string `json:"operationId"`
 	Parameters  []catalogSpecParam `json:"parameters"`
+	// Set by the spec author: read, write or destructive. Decides the action's safety when present.
+	ShuffleSafety string `json:"x-shuffle-safety"`
 }
 
 func parseCatalogSpec(specBody string) []catalogSpecOperation {
@@ -39607,7 +39607,97 @@ func catalogMatchOperation(action WorkflowAppAction, operations []catalogSpecOpe
 	return nil
 }
 
-func catalogSafety(app WorkflowApp, action WorkflowAppAction, method string) (string, string) {
+// How safe an action is, for approvals. In order:
+//  1. x-shuffle-safety (read, write or destructive) on the operation in the app's spec
+//  2. catalogReviewedSafety, checked by hand
+//  3. the HTTP method: GET/HEAD read, DELETE destructive, anything else (POST included) write
+//
+// Then the verb can only raise it, never lower it: a removal verb makes it destructive, and a change verb
+// makes a read a write. The verb is read where it sits: the last fixed segment of the path (what is
+// actually called, e.g. /devices/{id}/reboot) and the first word of the action's label (the spec author's
+// "Archive a page"). Only there, since words like block, merge or release are nouns elsewhere.
+var catalogChangeWords = map[string]bool{
+	"create": true, "send": true, "add": true, "update": true, "clear": true, "reset": true, "set": true,
+	"run": true, "execute": true, "start": true, "stop": true, "enable": true, "disable": true, "block": true,
+	"unblock": true, "isolate": true, "unisolate": true, "quarantine": true, "kill": true, "restart": true,
+	"reboot": true, "move": true, "upload": true, "import": true, "assign": true, "close": true, "resolve": true,
+	"merge": true, "approve": true, "reject": true, "cancel": true, "flush": true, "invalidate": true,
+	"rotate": true, "generate": true, "trigger": true, "submit": true, "write": true, "edit": true,
+	"modify": true, "patch": true, "put": true, "insert": true, "suspend": true, "lock": true, "unlock": true,
+	"grant": true, "invite": true, "publish": true, "mark": true, "change": true, "replace": true, "save": true,
+	"release": true, "acknowledge": true, "escalate": true, "contain": true,
+}
+
+var catalogRemoveWords = map[string]bool{
+	"delete": true, "remove": true, "purge": true, "wipe": true, "destroy": true, "erase": true, "archive": true,
+	"trash": true, "terminate": true, "drop": true, "truncate": true, "revoke": true, "uninstall": true,
+}
+
+// Codegen marks a second operation on the same path as <path>_shuffle_replace_<n>; that suffix isn't part of the URL
+var catalogPathSuffixPattern = regexp.MustCompile(`_shuffle_replace_[0-9]+$`)
+
+func catalogWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+}
+
+var catalogVersionSegment = regexp.MustCompile(`^v[0-9]+(\.[0-9]+)*$`)
+
+// Verbs that are also common resource names in paths (/merge_requests, /blocks/{id}, /trash), so a path
+// segment with them says nothing. The label's first word still counts.
+var catalogPathNounWords = map[string]bool{
+	"block": true, "merge": true, "change": true, "release": true, "patch": true, "put": true, "run": true,
+	"set": true, "mark": true, "import": true, "upload": true, "close": true, "contain": true, "lock": true,
+	"resolve": true, "archive": true, "trash": true, "drop": true, "save": true, "trigger": true, "generate": true,
+}
+
+// The words of the path's last fixed segment, skipping {params}, versions and noun-like words: /v1/queue/purge -> purge
+func catalogPathVerbWords(path string) []string {
+	segments := strings.Split(catalogPathSuffixPattern.ReplaceAllString(path, ""), "/")
+	for i := len(segments) - 1; i >= 0; i-- {
+		segment := strings.TrimSpace(segments[i])
+		if len(segment) == 0 || strings.HasPrefix(segment, "{") || catalogVersionSegment.MatchString(strings.ToLower(segment)) {
+			continue
+		}
+		words := []string{}
+		for _, word := range catalogWords(segment) {
+			if !catalogPathNounWords[word] {
+				words = append(words, word)
+			}
+		}
+		return words
+	}
+	return nil
+}
+
+// The first word of the label, or of the name without its method prefix: "Archive a page" -> archive
+func catalogNameVerb(action WorkflowAppAction) string {
+	words := catalogWords(action.Label)
+	if len(words) == 0 {
+		words = catalogWords(action.Name)
+		if len(words) > 1 && ArrayContains([]string{"get", "post", "put", "patch", "delete", "head", "connect"}, words[0]) {
+			words = words[1:]
+		}
+	}
+	for _, word := range words {
+		if word != "a" && word != "an" && word != "the" {
+			return word
+		}
+	}
+	return ""
+}
+
+func catalogSafety(app WorkflowApp, action WorkflowAppAction, operation *catalogSpecOperation) (string, string) {
+	method, path := "", ""
+	if operation != nil {
+		method, path = strings.ToUpper(operation.Method), operation.Path
+		switch marked := strings.ToLower(strings.TrimSpace(operation.ShuffleSafety)); marked {
+		case "read", "write", "destructive":
+			return marked, "spec"
+		}
+	}
+
 	appKey := catalogKey(app.Name)
 	for _, actionKey := range []string{catalogKey(action.Name), catalogKey(action.Label)} {
 		if safety, ok := catalogReviewedSafety[appKey+":"+actionKey]; ok {
@@ -39615,38 +39705,37 @@ func catalogSafety(app WorkflowApp, action WorkflowAppAction, method string) (st
 		}
 	}
 
-	words := strings.Fields(strings.ToLower(strings.NewReplacer("_", " ", "-", " ", ".", " ").Replace(action.Name + " " + action.Label)))
-	hasWord := func(set ...string) bool {
-		for _, word := range words {
-			if ArrayContains(set, word) {
-				return true
-			}
-		}
-		return false
-	}
-
+	safety, source := "write", "http_method"
 	switch method {
 	case "GET", "HEAD":
-		return "read", "http_method"
+		safety = "read"
 	case "DELETE":
 		return "destructive", "http_method"
-	case "POST":
-		if hasWord("search", "query", "filter", "list", "retrieve", "find", "lookup", "get") && !hasWord("create", "send", "add", "update", "delete", "remove") {
-			return "read", "name"
-		}
-		return "write", "http_method"
-	case "PUT", "PATCH", "CONNECT":
-		return "write", "http_method"
+	case "":
+		// No matching operation in the spec: nothing says it's a read
+		source = "unknown_method"
 	}
 
-	readOnly, destructive, _ := inferMCPActionBehavior(action)
-	if destructive {
-		return "destructive", "name"
+	pathWords, nameVerb := catalogPathVerbWords(path), catalogNameVerb(action)
+	has := func(set map[string]bool) string {
+		for _, word := range pathWords {
+			if set[word] {
+				return "path"
+			}
+		}
+		if set[nameVerb] {
+			return "name"
+		}
+		return ""
 	}
-	if readOnly {
-		return "read", "name"
+
+	if found := has(catalogRemoveWords); len(found) > 0 {
+		return "destructive", found
 	}
-	return "write", "name"
+	if found := has(catalogChangeWords); safety == "read" && len(found) > 0 {
+		return "write", found
+	}
+	return safety, source
 }
 
 func catalogApprovalMode(safety string) string {
@@ -39761,7 +39850,7 @@ func buildAppActionCatalog(app WorkflowApp, specBody string) []CatalogActionEntr
 			entry.Params = append(entry.Params, entryParam)
 		}
 
-		entry.Safety, entry.SafetySource = catalogSafety(app, action, entry.Method)
+		entry.Safety, entry.SafetySource = catalogSafety(app, action, operation)
 		entry.ApprovalMode = catalogApprovalMode(entry.Safety)
 
 		searchParts := []string{action.Name, action.Label, entry.Summary, entry.Path, app.Name, strings.Join(entry.Categories, " ")}

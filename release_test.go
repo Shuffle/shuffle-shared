@@ -5314,6 +5314,89 @@ func TestBuilderToolAndAppMatching(t *testing.T) {
 	}
 }
 
+// Safety: the spec's x-shuffle-safety, then the reviewed list, then the method. The path and the name only raise it.
+func TestCatalogSafety(t *testing.T) {
+	app := WorkflowApp{Name: "Some Tool"}
+	op := func(method, path, mark string) *catalogSpecOperation {
+		return &catalogSpecOperation{Method: method, Path: path, ShuffleSafety: mark}
+	}
+	cases := []struct {
+		name      string
+		operation *catalogSpecOperation
+		want      string
+		source    string
+	}{
+		{"get_list_alerts", op("GET", "/alerts", ""), "read", "http_method"},
+		{"delete_alert", op("DELETE", "/alerts/{id}", ""), "destructive", "http_method"},
+		{"patch_update_alert", op("PATCH", "/alerts/{id}", ""), "write", "http_method"},
+		// POST is a write unless the spec or the reviewed list says it's a read
+		{"post_search_events", op("POST", "/events/search", ""), "write", "http_method"},
+		{"post_search_events", op("POST", "/events/search", "read"), "read", "spec"},
+		// The spec mark wins over everything, including removal words
+		{"post_archive_report", op("POST", "/reports/archive", "write"), "write", "spec"},
+		{"get_list_alerts", op("GET", "/alerts", "destructive"), "destructive", "spec"},
+		// The path raises it even when the name sounds harmless
+		{"get_device_status", op("GET", "/devices/{id}/reboot", ""), "write", "path"},
+		{"post_update_page", op("POST", "/pages/{id}/archive", ""), "write", "http_method"},
+		{"post_update_page", op("POST", "/pages/{id}/delete", ""), "destructive", "path"},
+		{"post_send_items", op("POST", "/queue/purge", ""), "destructive", "path"},
+		// So does the name
+		{"patch_archive_a_page", op("PATCH", "/v1/pages/{id}_shuffle_replace_0", ""), "destructive", "name"},
+		{"get_unlock_user", op("GET", "/users/{id}", ""), "write", "name"},
+		{"post_revoke_query_token", op("POST", "/tokens/{id}", ""), "destructive", "name"},
+		// Codegen's duplicate-path marker isn't a "replace" in the URL
+		{"get_retrieve_a_page", op("GET", "/v1/pages/{id}_shuffle_replace_0", ""), "read", "http_method"},
+		// Whole words only: settings isn't set, runs isn't run, deleted isn't delete
+		{"get_list_runs", op("GET", "/workflows/{id}/runs", ""), "read", "http_method"},
+		{"get_settings", op("GET", "/settings", ""), "read", "http_method"},
+		{"get_deleted_items", op("GET", "/items/deleted", ""), "read", "http_method"},
+		// Nouns that look like verbs don't count: only the label's first word and the path's last fixed segment do
+		{"get_retrieve_a_block", op("GET", "/v1/blocks/{id}", ""), "read", "http_method"},
+		{"get_retrieve_block_children", op("GET", "/v1/blocks/{id}/children", ""), "read", "http_method"},
+		{"post_create_archive", op("POST", "/v2/archives", ""), "write", "http_method"},
+		{"get_list_merge_requests", op("GET", "/projects/{id}/merge_requests", ""), "read", "http_method"},
+		{"get_list_trash", op("GET", "/drive/trash", ""), "read", "http_method"},
+		// RPC-style paths carry the verb in the last segment
+		{"post_by_query", op("POST", "/{index}/_delete_by_query", ""), "destructive", "path"},
+		{"post_message", op("POST", "/api/chat.delete", ""), "destructive", "path"},
+		// No matching operation: nothing says it's a read
+		{"search_things", nil, "write", "unknown_method"},
+	}
+	for _, c := range cases {
+		got, source := catalogSafety(app, WorkflowAppAction{Name: c.name}, c.operation)
+		if got != c.want || source != c.source {
+			path := ""
+			if c.operation != nil {
+				path = c.operation.Method + " " + c.operation.Path
+			}
+			t.Errorf("%s (%s): got %s/%s, want %s/%s", c.name, path, got, source, c.want, c.source)
+		}
+	}
+
+	// The label is the spec author's summary; its first word is the verb
+	if got, _ := catalogSafety(app, WorkflowAppAction{Name: "get_merge_request", Label: "Get merge request"}, op("GET", "/projects/{id}/merge_requests/{iid}", "")); got != "read" {
+		t.Errorf("Get merge request is a read, got %s", got)
+	}
+	if got, _ := catalogSafety(app, WorkflowAppAction{Name: "patch_page", Label: "Archive a page"}, op("PATCH", "/v1/pages/{id}", "")); got != "destructive" {
+		t.Errorf("Archive a page is destructive, got %s", got)
+	}
+
+	// The reviewed list beats the method, but not the spec mark
+	notion := WorkflowApp{Name: "Notion"}
+	if got, source := catalogSafety(notion, WorkflowAppAction{Name: "post_search"}, op("POST", "/v1/search", "")); got != "read" || source != "reviewed" {
+		t.Errorf("reviewed Notion search: got %s/%s", got, source)
+	}
+
+	// x-shuffle-safety is read from the spec
+	operations := parseCatalogSpec(`{"paths":{"/x":{"post":{"summary":"Compare","x-shuffle-safety":"read"},"get":{"summary":"Get"}}}}`)
+	for _, operation := range operations {
+		want := map[string]string{"POST": "read", "GET": ""}[operation.Method]
+		if operation.ShuffleSafety != want {
+			t.Errorf("%s /x: x-shuffle-safety %q, want %q", operation.Method, operation.ShuffleSafety, want)
+		}
+	}
+}
+
 // Updates through /api/v2/{category}/{key} change only the fields sent
 func TestMergeStoredRecord(t *testing.T) {
 	stored := `{"title":"Phish","status":"New","activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"x","tags":["a"]}}`
