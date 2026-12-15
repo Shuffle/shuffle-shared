@@ -41298,10 +41298,11 @@ const workflowBuilderAppName = "Shuffle_Workflows_Builder"
 const shuffleAppsAppId = "7db43ccd25261967b095cfbd467a75cc"
 const shuffleAppsAppName = "shuffle_apps"
 
-// Shuffle's own apps for security records and files, served by this backend
+// Shuffle's own apps for security records and files, served by this backend. Incidents and
+// vulnerabilities are the long-standing apps workflows already use, over the /api/v2/{category} routes.
 const (
-	shuffleIncidentsAppId       = "d348f6a40eef34c6612c0f36ed986c8a"
-	shuffleVulnerabilitiesAppId = "b813564138b7dd5a7655bd9edaf1dac3"
+	shuffleIncidentsAppId       = "48793430d21468f9e371ace402efcd8e"
+	shuffleVulnerabilitiesAppId = "a92601b227d534edb614986f5beedf52"
 	shuffleFilesAppId           = "a4fa8dc3da9273f9926fa9a936995b6a"
 )
 

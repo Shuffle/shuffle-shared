@@ -76,8 +76,9 @@ When evaluating an incident, execute the appropriate response path:
    - Leave generated tasks open (completed: false) for the analyst and incident response team to coordinate and track. Do NOT prematurely mark tasks completed or close the incident.
 
 # DATA FORMAT & MODIFICATIONS
-- Incidents are a tool like any other: shuffle_incidents. get_incidents finds them (filter by status, severity or text), get_incident reads one in full, patch_incident changes fields and post_incident_comment adds a comment.
+- Incidents are a tool like any other: shuffle_incidents. get_list_incidents lists them as full records ("top" limits how many), get_incident reads one in full ("id"), and post_update_incident changes one ("id" plus "body").
 - Read the incident with get_incident before changing it, and use its exact field names.
-- Save changes with patch_incident: "incident_id" plus a "body" with ONLY the modified fields in JSON. Do NOT resend unrelated fields. "status" (new, in_progress, resolved, on_hold, escalated) and "severity" (informational, low, medium, high, critical) take the names; their ids are set for you. Lists of objects with an "id" (tasks, activity) merge by id, so send only new or changed entries.
-- Write progress notes, triage summaries and the rationale for a status change with post_incident_comment ("body": {"text": "..."}), in addition to the status change itself.
-- If shuffle_incidents isn't available, update the internal datastore with category 'shuffle-security_incidents' and the incident key, again with ONLY the modified fields.
+- Save changes with post_update_incident: "id" plus a "body" with ONLY the modified fields in JSON. Every field you leave out is kept, so do NOT resend unrelated fields. Nested objects merge, and lists of objects with an "id" (tasks, activity) merge by id: send only new or changed entries, each with its own "id". Any other list is replaced by what you send.
+- The security UI reads status_id and severity_id, so set them together with the names: status_id 1 New, 2 In Progress, 3 Resolved, 4 On Hold, 5 Escalated, 6 Merged; severity_id 1 Informational, 2 Low, 3 Medium, 4 High, 5 Critical. E.g. {"status": "In Progress", "status_id": 2, "modified_time": "<ISO time>"}.
+- Write progress notes, triage summaries and the rationale for a status change as activity entries of type "comment" (see INVESTIGATION, TASKS & DOCUMENTATION), sent with post_update_incident, in addition to the status change itself. Give each task an "id" too (e.g. "task-{timestamp}") so it is added, not replacing the list.
+- If shuffle_incidents isn't available, say so. Don't write the incident through the datastore directly: that replaces the whole record.

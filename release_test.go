@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"reflect"
 	"fmt"
 	"github.com/frikky/kin-openapi/openapi3"
 	cache "github.com/patrickmn/go-cache"
@@ -5004,10 +5005,10 @@ func TestAgentApprovalScopes(t *testing.T) {
 	}
 
 	// Shuffle's own apps: writes run, deletes ask
-	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "patch_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "patch_incident", Safety: "write"}, ""); kind != "builder" {
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "post_update_incident"), shuffleIncidentsAppId, "shuffle_incidents", "", &CatalogActionEntry{Action: "post_update_incident", Safety: "write"}, ""); kind != "builder" {
 		t.Fatalf("internal write should never ask, got kind %s", kind)
 	}
-	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "delete_incident"), "d348f6a40eef34c6612c0f36ed986c8a", "shuffle_incidents", "", &CatalogActionEntry{Action: "delete_incident", Safety: "destructive"}, ""); kind != "destructive" {
+	if kind, _, _ := builderApprovalScope(step("shuffle_incidents", "delete_incident"), shuffleIncidentsAppId, "shuffle_incidents", "", &CatalogActionEntry{Action: "delete_incident", Safety: "destructive"}, ""); kind != "destructive" {
 		t.Fatalf("internal delete should ask, got kind %s", kind)
 	}
 
@@ -5238,6 +5239,33 @@ func TestBuilderToolAndAppMatching(t *testing.T) {
 	}
 }
 
+// Updates through /api/v2/{category}/{key} change only the fields sent
+func TestMergeStoredRecord(t *testing.T) {
+	stored := `{"title":"Phish","status":"New","activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"x","tags":["a"]}}`
+	cases := []struct{ name, body, want string }{
+		{"partial update keeps the rest", `{"status":"Resolved"}`,
+			`{"activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"x","tags":["a"]},"status":"Resolved","title":"Phish"}`},
+		{"keyed list item is added", `{"activity":[{"id":"a2","text":"note"}]}`,
+			`{"activity":[{"id":"a1","text":"opened"},{"id":"a2","text":"note"}],"meta":{"owner":"x","tags":["a"]},"status":"New","title":"Phish"}`},
+		{"nested object merges", `{"meta":{"owner":"y"}}`,
+			`{"activity":[{"id":"a1","text":"opened"}],"meta":{"owner":"y","tags":["a"]},"status":"New","title":"Phish"}`},
+		{"datastore key/value form is saved as sent", `{"key":"k","value":"v"}`, `{"key":"k","value":"v"}`},
+		{"non-object body is saved as sent", `"plain"`, `"plain"`},
+	}
+	for _, c := range cases {
+		got := string(mergeStoredRecord(stored, []byte(c.body)))
+		var gotJSON, wantJSON interface{}
+		json.Unmarshal([]byte(got), &gotJSON)
+		json.Unmarshal([]byte(c.want), &wantJSON)
+		if !reflect.DeepEqual(gotJSON, wantJSON) {
+			t.Errorf("%s:\n got  %s\n want %s", c.name, got, c.want)
+		}
+	}
+	if got := string(mergeStoredRecord(`not json`, []byte(`{"status":"x"}`))); got != `{"status":"x"}` {
+		t.Errorf("a stored value that isn't an object must be replaced, got %s", got)
+	}
+}
+
 // Shuffle's own apps are ready with no saved auth; other apps that need auth are not
 func TestCatalogReadinessInternalApps(t *testing.T) {
 	cacheEnabled := project.CacheDb
@@ -5299,12 +5327,6 @@ func TestResponseStructsKeepJSONKeys(t *testing.T) {
 		t.Errorf("isUnifiedMCPError: wrapped internal results")
 	}
 
-	// Security records: fields a record lacks are left out, labels are lowercase
-	incident := map[string]interface{}{"title": "Phish", "status_id": float64(3), "severity": "High"}
-	check("incident row", securityRecordRow("incidents", CacheKeyData{Key: "i1", Created: 1, Edited: 2}, incident),
-		`{"id":"i1","created":1,"edited":2,"title":"Phish","status":"resolved","severity":"high"}`)
-	check("vulnerability row", securityRecordRow("vulnerabilities", CacheKeyData{Key: "v1"}, map[string]interface{}{"cve_id": "CVE-1", "severity": "High"}),
-		`{"id":"v1","created":0,"edited":0,"severity":"High","cve_id":"CVE-1"}`)
 
 	// Skill file: references only for the skill itself, null when it ships none
 	check("skill file", agentSkillResourceResponse{Success: true, Skill: "s", Path: "references/a.md", Content: "c", Next: "n"},

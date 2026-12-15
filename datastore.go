@@ -17,7 +17,6 @@ import (
 	"os"
 	"strconv"
 	"sort"
-	"time"
 	"crypto/sha1"
 
 	uuid "github.com/satori/go.uuid"
@@ -108,6 +107,15 @@ func HandleDatastorePostRedirect(resp http.ResponseWriter, request *http.Request
 		resp.WriteHeader(400)
 		resp.Write([]byte(`{"success": false, "reason": "Failed to read request body"}`))
 		return
+	}
+
+	// Only the fields sent change: {"status": "resolved"} must not wipe the rest of the incident
+	stored, err := GetDatastoreKey(ctx, parsedKey, category)
+	if (err != nil || stored == nil || len(stored.Value) == 0) && category == "shuffle-security_vulns" {
+		stored, err = GetDatastoreKey(ctx, parsedKey, "shuffle-security_vulnerabilities")
+	}
+	if err == nil && stored != nil {
+		body = mergeStoredRecord(stored.Value, body)
 	}
 
 	newRequest := request.Clone(context.Background())
@@ -2612,20 +2620,6 @@ func handleRunDatastoreAutomation(ctx context.Context, cacheData CacheKeyData, a
 	return nil
 }
 
-// ---- Security records (incidents, vulnerabilities) for agents and MCP ----
-// Compact lists, one record, field-level updates and incident comments over the datastore categories the
-// security UI uses. Every read and write goes through the datastore routes themselves (InternalRouter, with
-// the caller's own auth), so their permission and RBAC checks still apply.
-
-var securityRecordCategories = map[string]string{
-	"incidents":       "shuffle-security_incidents",
-	"vulnerabilities": "shuffle-security_vulns",
-}
-
-// OCSF ids, as the security UI maps them (status_id and severity_id are what it reads)
-var incidentStatuses = []string{"", "New", "In Progress", "Resolved", "On Hold", "Escalated", "Merged"}
-var incidentSeverities = []string{"", "Informational", "Low", "Medium", "High", "Critical"}
-
 // Sends a request to another route of this backend as the same caller
 func forwardInternalRequest(request *http.Request, method, path, contentType string, body []byte) (int, []byte) {
 	if InternalRouter == nil {
@@ -2645,402 +2639,29 @@ func forwardInternalRequest(request *http.Request, method, path, contentType str
 	return recorder.Code, recorder.Body.Bytes()
 }
 
-// /api/v1/security/{kind}[/{id}[/comments]] -> kind, category, id
-func parseSecurityRecordPath(request *http.Request) (string, string, string) {
-	location := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
-	if len(location) < 4 {
-		return "", "", ""
-	}
-
-	kind := location[3]
-	id := ""
-	if len(location) >= 5 {
-		id, _ = url.PathUnescape(location[4])
-	}
-	return kind, securityRecordCategories[kind], id
-}
-
-// First non-empty value among dot paths, e.g. "finding_info.title"
-func securityRecordField(record map[string]interface{}, paths ...string) interface{} {
-	for _, path := range paths {
-		var current interface{} = record
-		for _, part := range strings.Split(path, ".") {
-			object, ok := current.(map[string]interface{})
-			if !ok {
-				current = nil
-				break
-			}
-			current = object[part]
-		}
-
-		if current != nil && fmt.Sprintf("%v", current) != "" {
-			return current
-		}
-	}
-	return nil
-}
-
-func securityRecordLabel(labels []string, id interface{}, fallback interface{}) string {
-	if number, ok := id.(float64); ok && int(number) > 0 && int(number) < len(labels) {
-		return strings.ToLower(strings.ReplaceAll(labels[int(number)], " ", "_"))
-	}
-	if fallback != nil {
-		return strings.ToLower(strings.ReplaceAll(fmt.Sprintf("%v", fallback), " ", "_"))
-	}
-	return ""
-}
-
-// One record in a list. Values come from free-form records, so they keep their JSON type;
-// fields the record doesn't have are left out.
-type securityRecordSummary struct {
-	Id       string      `json:"id,omitempty"`
-	Created  int64       `json:"created"`
-	Edited   int64       `json:"edited"`
-	Title    interface{} `json:"title,omitempty"`
-	Status   interface{} `json:"status,omitempty"`
-	Severity interface{} `json:"severity,omitempty"`
-
-	// Incidents
-	Assignee     interface{} `json:"assignee,omitempty"`
-	CreatedTime  interface{} `json:"created_time,omitempty"`
-	ModifiedTime interface{} `json:"modified_time,omitempty"`
-
-	// Vulnerabilities
-	Category    interface{} `json:"category,omitempty"`
-	AssetName   interface{} `json:"asset_name,omitempty"`
-	CveId       interface{} `json:"cve_id,omitempty"`
-	PackageName interface{} `json:"package_name,omitempty"`
-	LastSeen    interface{} `json:"last_seen,omitempty"`
-}
-
-// nil for an empty label, so it is left out like a missing field
-func securityRecordLabelValue(label string) interface{} {
-	if len(label) == 0 {
-		return nil
-	}
-	return label
-}
-
-func securityRecordRow(kind string, key CacheKeyData, record map[string]interface{}) securityRecordSummary {
-	field := func(paths ...string) interface{} { return securityRecordField(record, paths...) }
-	row := securityRecordSummary{Id: key.Key, Created: key.Created, Edited: key.Edited}
-
-	if kind == "incidents" {
-		row.Title = field("title", "finding_info.title", "message")
-		row.Status = securityRecordLabelValue(securityRecordLabel(incidentStatuses, field("status_id"), field("status")))
-		row.Severity = securityRecordLabelValue(securityRecordLabel(incidentSeverities, field("severity_id"), field("severity")))
-		row.Assignee = field("metadata.extensions.custom_attributes.assignee", "assignee")
-		row.CreatedTime = field("created_time", "time")
-		row.ModifiedTime = field("modified_time")
-		return row
-	}
-
-	row.Title = field("title")
-	row.Severity = field("severity")
-	row.Status = field("status")
-	row.Category = field("category")
-	row.AssetName = field("asset_name")
-	row.CveId = field("cve_id")
-	row.PackageName = field("package_name")
-	row.LastSeen = field("last_seen")
-	return row
-}
-
-type securityRecordsResponse struct {
-	Success    bool                    `json:"success"`
-	Kind       string                  `json:"kind"`
-	Count      int                     `json:"count"`
-	Records    []securityRecordSummary `json:"records"`
-	NextCursor string                  `json:"next_cursor,omitempty"`
-	Next       string                  `json:"next"`
-}
-
-type securityRecordResponse struct {
-	Success bool                   `json:"success"`
-	Kind    string                 `json:"kind"`
-	Id      string                 `json:"id"`
-	Record  map[string]interface{} `json:"record"` // free-form: the record as stored
-}
-
-type securityRecordUpdateResponse struct {
-	Success bool     `json:"success"`
-	Kind    string   `json:"kind"`
-	Id      string   `json:"id"`
-	Changed []string `json:"changed"`
-}
-
-// A comment as the security UI reads it from metadata.extensions.custom_attributes.comments
-type incidentComment struct {
-	Author    string `json:"author"`
-	Timestamp string `json:"timestamp"`
-	Text      string `json:"text"`
-}
-
-type incidentCommentResponse struct {
-	Success  bool   `json:"success"`
-	Id       string `json:"id"`
-	Comments int    `json:"comments"`
-}
-
-// GET /api/v1/security/{kind}?query=&status=&severity=&limit=&cursor=
-func HandleListSecurityRecords(resp http.ResponseWriter, request *http.Request) {
-	if HandleCors(resp, request) {
-		return
-	}
-	if _, err := HandleApiAuthentication(resp, request); err != nil {
-		writeJSONReason(resp, 401, "Authentication failed")
-		return
-	}
-
-	kind, category, _ := parseSecurityRecordPath(request)
-	if len(category) == 0 {
-		writeJSONReason(resp, 400, "Use /api/v1/security/incidents or /api/v1/security/vulnerabilities")
-		return
-	}
-
-	params := request.URL.Query()
-	query := strings.ToLower(strings.TrimSpace(params.Get("query")))
-	status := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(params.Get("status")), " ", "_"))
-	severity := strings.ToLower(strings.TrimSpace(params.Get("severity")))
-	limit, _ := strconv.Atoi(params.Get("limit"))
-	if limit <= 0 {
-		limit = 25
-	} else if limit > 100 {
-		limit = 100
-	}
-
-	// Filters scan at most 500 records per call. Move them into the datastore query if categories grow past that.
-	rows := []securityRecordSummary{}
-	cursor := params.Get("cursor")
-	for scanned := 0; scanned < 500; {
-		// Ask only for what still fits, so a page never holds matches past the limit that the cursor would skip
-		path := fmt.Sprintf("/api/v2/datastore/category/%s?top=%d", url.PathEscape(category), limit-len(rows))
-		if len(cursor) > 0 {
-			path += "&cursor=" + url.QueryEscape(cursor)
-		}
-
-		code, body := forwardInternalRequest(request, "GET", path, "application/json", nil)
-		if code >= 300 {
-			writeJSONBody(resp, code, body)
-			return
-		}
-
-		page := CacheReturn{}
-		if err := json.Unmarshal(body, &page); err != nil {
-			log.Printf("[ERROR] Security records: unreadable datastore page for %s: %s", category, err)
-			writeJSONReason(resp, 500, "Failed reading the records")
-			return
-		}
-		for _, key := range page.Keys {
-			if len(query) > 0 && !strings.Contains(strings.ToLower(key.Key+" "+key.Value), query) {
-				continue
-			}
-
-			// A value that isn't a JSON object still lists, by its key and dates
-			record := map[string]interface{}{}
-			if err := json.Unmarshal([]byte(key.Value), &record); err != nil {
-				record = map[string]interface{}{}
-			}
-			row := securityRecordRow(kind, key, record)
-			wrongStatus := len(status) > 0 && row.Status != status
-			wrongSeverity := len(severity) > 0 && row.Severity != severity
-			if wrongStatus || wrongSeverity {
-				continue
-			}
-			rows = append(rows, row)
-		}
-
-		scanned += len(page.Keys)
-		cursor = page.Cursor
-		if len(page.Keys) == 0 || len(cursor) == 0 || len(rows) >= limit {
-			break
-		}
-	}
-
-	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Edited > rows[j].Edited })
-
-	output := securityRecordsResponse{Success: true, Kind: kind, Count: len(rows), Records: rows}
-	if len(cursor) > 0 {
-		output.NextCursor = cursor
-		output.Next = "More records exist: pass next_cursor as cursor to continue."
-	} else {
-		output.Next = "Get one record by its id for the full details."
-	}
-	writeJSON(resp, 200, output)
-}
-
-// Reads one record through the datastore route: the record, or the route's own error
-func getSecurityRecord(request *http.Request, category, id string) (map[string]interface{}, int, []byte) {
-	code, body := forwardInternalRequest(request, "GET", fmt.Sprintf("/api/v2/datastore/category/%s/%s", url.PathEscape(category), url.PathEscape(id)), "application/json", nil)
-	if code >= 300 {
-		return nil, code, body
-	}
-
-	key := CacheKeyData{}
-	record := map[string]interface{}{}
-	if err := json.Unmarshal(body, &key); err != nil || json.Unmarshal([]byte(key.Value), &record) != nil {
-		return nil, 404, []byte(failureJSON(fmt.Sprintf("Record '%s' not found or not JSON", id)))
-	}
-	return record, code, body
-}
-
-func saveSecurityRecord(request *http.Request, category, id string, record map[string]interface{}) (int, []byte) {
-	value, _ := json.Marshal(record)
-	// Like a manual save in the UI: the whole record, without re-running the category's automations
-	body, _ := json.Marshal([]CacheKeyData{{Key: id, Value: string(value), Category: category, IgnoreSecurityRules: true}})
-	return forwardInternalRequest(request, "POST", "/api/v2/datastore", "application/json", body)
-}
-
-// GET /api/v1/security/{kind}/{id}
-func HandleGetSecurityRecord(resp http.ResponseWriter, request *http.Request) {
-	if HandleCors(resp, request) {
-		return
-	}
-	if _, err := HandleApiAuthentication(resp, request); err != nil {
-		writeJSONReason(resp, 401, "Authentication failed")
-		return
-	}
-
-	kind, category, id := parseSecurityRecordPath(request)
-	if len(category) == 0 || len(id) == 0 {
-		writeJSONReason(resp, 400, "Use /api/v1/security/{incidents|vulnerabilities}/{id}")
-		return
-	}
-
-	record, code, body := getSecurityRecord(request, category, id)
-	if record == nil {
-		writeJSONBody(resp, code, body)
-		return
-	}
-
-	writeJSON(resp, 200, securityRecordResponse{Success: true, Kind: kind, Id: id, Record: record})
-}
-
-// PATCH /api/v1/security/{kind}/{id}: merges the body into the record (nested objects merge, lists of
-// objects with an id merge by id, anything else is replaced) and saves it. For incidents, status and
-// severity accept the names (e.g. "resolved", "high") and keep status_id and severity_id in step.
-func HandleUpdateSecurityRecord(resp http.ResponseWriter, request *http.Request) {
-	if HandleCors(resp, request) {
-		return
-	}
-	if _, err := HandleApiAuthentication(resp, request); err != nil {
-		writeJSONReason(resp, 401, "Authentication failed")
-		return
-	}
-
-	kind, category, id := parseSecurityRecordPath(request)
+// A partial update merged into the stored record: objects merge, lists of objects with an id merge by id,
+// anything else is replaced. A body that isn't a JSON object, or is the datastore's own {"key", "value"}
+// form, is saved as sent.
+func mergeStoredRecord(storedValue string, body []byte) []byte {
 	changes := map[string]interface{}{}
-	body, _ := ioutil.ReadAll(request.Body)
-	if len(category) == 0 || len(id) == 0 || json.Unmarshal(body, &changes) != nil || len(changes) == 0 {
-		writeJSONReason(resp, 400, "Send the fields to change as a JSON object to /api/v1/security/{incidents|vulnerabilities}/{id}")
-		return
+	if json.Unmarshal(body, &changes) != nil || len(changes) == 0 {
+		return body
+	}
+	_, hasKey := changes["key"]
+	_, hasValue := changes["value"]
+	if hasKey && hasValue {
+		return body
 	}
 
-	record, code, errorBody := getSecurityRecord(request, category, id)
-	if record == nil {
-		writeJSONBody(resp, code, errorBody)
-		return
+	existing := map[string]interface{}{}
+	if json.Unmarshal([]byte(storedValue), &existing) != nil || len(existing) == 0 {
+		return body
 	}
 
-	if kind == "incidents" {
-		for _, pair := range []struct {
-			name   string
-			labels []string
-		}{{"status", incidentStatuses}, {"severity", incidentSeverities}} {
-			value, ok := changes[pair.name].(string)
-			if !ok {
-				continue
-			}
-
-			normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), " ", "_"))
-			if normalized == "closed" {
-				normalized = "resolved"
-			}
-			found := false
-			for index, label := range pair.labels {
-				if index > 0 && strings.ToLower(strings.ReplaceAll(label, " ", "_")) == normalized {
-					changes[pair.name], changes[pair.name+"_id"], found = label, index, true
-				}
-			}
-			if !found {
-				options := []string{}
-				for _, label := range pair.labels[1:] {
-					options = append(options, strings.ToLower(strings.ReplaceAll(label, " ", "_")))
-				}
-				writeJSONReason(resp, 400, fmt.Sprintf("Unknown %s '%s'. Use one of: %s", pair.name, value, strings.Join(options, ", ")))
-				return
-			}
-		}
-		changes["modified_time"] = time.Now().UTC().Format(time.RFC3339)
-	}
-
-	updated := mergeJSON(record, changes)
-	if code, body := saveSecurityRecord(request, category, id, updated); code >= 300 {
-		writeJSONBody(resp, code, body)
-		return
-	}
-
-	changed := []string{}
-	for name := range changes {
-		changed = append(changed, name)
-	}
-	sort.Strings(changed)
-	writeJSON(resp, 200, securityRecordUpdateResponse{Success: true, Kind: kind, Id: id, Changed: changed})
-}
-
-// POST /api/v1/security/incidents/{id}/comments {"text": "..."}: appends a comment as the caller
-func HandleAddIncidentComment(resp http.ResponseWriter, request *http.Request) {
-	if HandleCors(resp, request) {
-		return
-	}
-	user, err := HandleApiAuthentication(resp, request)
+	merged, err := json.Marshal(mergeJSON(existing, changes))
 	if err != nil {
-		writeJSONReason(resp, 401, "Authentication failed")
-		return
+		log.Printf("[WARNING] Failed merging a datastore update into the stored record: %s", err)
+		return body
 	}
-
-	_, category, id := parseSecurityRecordPath(request)
-	input := struct {
-		Text string `json:"text"`
-	}{}
-	body, _ := ioutil.ReadAll(request.Body)
-	bodyErr := json.Unmarshal(body, &input)
-	if bodyErr != nil || category != securityRecordCategories["incidents"] || len(id) == 0 || len(strings.TrimSpace(input.Text)) == 0 {
-		writeJSONReason(resp, 400, `Send {"text": "..."} to /api/v1/security/incidents/{id}/comments`)
-		return
-	}
-
-	record, code, errorBody := getSecurityRecord(request, category, id)
-	if record == nil {
-		writeJSONBody(resp, code, errorBody)
-		return
-	}
-
-	// Comments live where the UI reads them: metadata.extensions.custom_attributes.comments
-	path := []string{"metadata", "extensions", "custom_attributes"}
-	current := record
-	for _, part := range path {
-		next, ok := current[part].(map[string]interface{})
-		if !ok {
-			next = map[string]interface{}{}
-			current[part] = next
-		}
-		current = next
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339)
-	comments, _ := current["comments"].([]interface{})
-	current["comments"] = append(comments, incidentComment{
-		Author:    user.Username,
-		Timestamp: now,
-		Text:      strings.TrimSpace(input.Text),
-	})
-	record["modified_time"] = now
-
-	if code, body := saveSecurityRecord(request, category, id, record); code >= 300 {
-		writeJSONBody(resp, code, body)
-		return
-	}
-
-	writeJSON(resp, 200, incidentCommentResponse{Success: true, Id: id, Comments: len(comments) + 1})
+	return merged
 }
