@@ -29660,6 +29660,16 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 		return workflowExecution, ExecInfo{}, "No active environments found", errors.New(fmt.Sprintf("No active env found for org %s", workflowExecution.ExecutionOrg))
 	}
 
+	defaultEnvironmentName := ""
+	defaultEnvironmentCloud := false
+	for _, env := range allEnvs {
+		if env.Default {
+			defaultEnvironmentName = env.Name
+			defaultEnvironmentCloud = env.Type == "cloud" || strings.ToLower(env.Name) == "cloud"
+			break
+		}
+	}
+
 	// Check if the actions are children of the startnode?
 	imageNames := []string{}
 	cloudExec := false
@@ -29692,24 +29702,26 @@ func PrepareWorkflowExecution(ctx context.Context, workflow Workflow, request *h
 		}
 
 		if !found {
-			if action.Environment == "Shuffle" && project.Environment == "cloud" {
+			if len(prevEnvironment) > 0 {
+				action.Environment = prevEnvironment
+				workflowExecution.Workflow.Actions[actionIndex].Environment = prevEnvironment
+			} else if len(defaultEnvironmentName) > 0 {
+				log.Printf("[WARNING][%s] Action env '%s' not found for org %s; running on default env '%s'", workflowExecution.ExecutionId, action.Environment, workflowExecution.ExecutionOrg, defaultEnvironmentName)
+				action.Environment = defaultEnvironmentName
+				workflowExecution.Workflow.Actions[actionIndex].Environment = defaultEnvironmentName
+				if defaultEnvironmentCloud {
+					cloudExec = true
+				} else {
+					onpremExecution = true
+				}
+				prevEnvironment = defaultEnvironmentName
+			} else if project.Environment == "cloud" {
 				action.Environment = "Cloud"
 				workflowExecution.Workflow.Actions[actionIndex].Environment = "Cloud"
 				cloudExec = true
 			} else {
-				if project.Environment == "cloud" { 
-					action.Environment = "Cloud"
-					workflowExecution.Workflow.Actions[actionIndex].Environment = "Cloud"
-					cloudExec = true
-				} else {
-					action.Environment = "Shuffle"
-					workflowExecution.Workflow.Actions[actionIndex].Environment = "Shuffle"
-				}
-			}
-
-			if len(prevEnvironment) > 0 {
-				action.Environment = prevEnvironment
-				workflowExecution.Workflow.Actions[actionIndex].Environment = prevEnvironment
+				action.Environment = "Shuffle"
+				workflowExecution.Workflow.Actions[actionIndex].Environment = "Shuffle"
 			}
 		} else {
 			prevEnvironment = action.Environment
