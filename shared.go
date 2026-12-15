@@ -2522,8 +2522,8 @@ func AddAppAuthentication(resp http.ResponseWriter, request *http.Request) {
 		appAuth.App.LargeImage = app.LargeImage
 	}
 
-	// If manual editing, reset verification
-	appAuth.Validation = TypeValidation{}
+	// Keep existing validation on edit (e.g. rename); a workflow run re-validates it
+	appAuth.Validation = originalAuth.Validation
 
 	appAuth.OrgId = user.ActiveOrg.Id
 	appAuth.Defined = true
