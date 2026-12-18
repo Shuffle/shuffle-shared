@@ -1959,7 +1959,7 @@ const (
 )
 
 // Loads the latest execution from the database and extracts or initializes the AgentOutput for startNode.
-func loadAgentStateFromDB(ctx context.Context, execution WorkflowExecution, startNode Action, params AgentNodeParams, originalUserInput string, allowedActionString string, incomingAgentOutput AgentOutput) (WorkflowExecution, Action, AgentOutput) {
+func loadAgentStateFromDB(ctx context.Context, execution WorkflowExecution, startNode Action, params AgentNodeParams, originalUserInput string, allowedActionString string, incomingAgentOutput AgentOutput) (WorkflowExecution, Action, AgentOutput, error) {
 	if !standalone && len(execution.Results) == 0 && len(execution.Workflow.ID) == 0 {
 		callerResults := execution.Results
 		dbExecution, dbErr := GetWorkflowExecution(ctx, execution.ExecutionId)
@@ -1998,10 +1998,26 @@ func loadAgentStateFromDB(ctx context.Context, execution WorkflowExecution, star
 		}
 
 		rawResultText := existingResult.Result
-		if strings.Contains(rawResultText, "Result too large to handle") {
+		var offloadStub struct {
+			Success *bool  `json:"success"`
+			Reason  string `json:"reason"`
+			ID      string `json:"id"`
+		}
+		isOffloadStub := len(rawResultText) < 1024 &&
+			strings.Contains(rawResultText, "Result too large to handle") &&
+			json.Unmarshal([]byte(rawResultText), &offloadStub) == nil &&
+			offloadStub.Success != nil && !*offloadStub.Success &&
+			strings.HasPrefix(offloadStub.Reason, "Result too large to handle") &&
+			len(offloadStub.ID) > 0
+		if isOffloadStub {
 			fullResultText, fileErr := getExecutionFileValue(ctx, execution, existingResult)
 			if fileErr == nil && len(fullResultText) > 0 {
 				rawResultText = fullResultText
+			} else if len(incomingAgentOutput.Decisions) == 0 {
+				if fileErr != nil {
+					return execution, startNode, agentOutput, fmt.Errorf("failed loading offloaded agent state for node %s: %w", startNode.ID, fileErr)
+				}
+				return execution, startNode, agentOutput, fmt.Errorf("offloaded agent state file for node %s was empty", startNode.ID)
 			}
 		}
 
@@ -2069,7 +2085,7 @@ func loadAgentStateFromDB(ctx context.Context, execution WorkflowExecution, star
 		agentOutput.AllowedActions = allowedActions
 	}
 
-	return execution, startNode, agentOutput
+	return execution, startNode, agentOutput, nil
 }
 
 // Ensures agentOutput.Decisions always ends with a completed "finish" decision and no earlier decision is left in "RUNNING".
@@ -3386,7 +3402,12 @@ func HandleAiAgentExecutionStart2(ctx context.Context, execution WorkflowExecuti
 	// 1. Load existing state from DB (if any)
 	rawParams := parseNodeParams(startNode)
 	var agentOutput AgentOutput
-	execution, startNode, agentOutput = loadAgentStateFromDB(ctx, execution, startNode, rawParams, rawParams.UserInput, "", incomingAgentOutput)
+	var loadErr error
+	execution, startNode, agentOutput, loadErr = loadAgentStateFromDB(ctx, execution, startNode, rawParams, rawParams.UserInput, "", incomingAgentOutput)
+	if loadErr != nil {
+		log.Printf("[ERROR][%s] AI Agent: %v (refusing to restart from Turn 0)", execution.ExecutionId, loadErr)
+		return startNode, loadErr
+	}
 
 	// 2. First Turn Initialization (runs ONLY ONCE when there are no prior decisions)
 	if len(agentOutput.Decisions) == 0 {
