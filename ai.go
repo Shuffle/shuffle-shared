@@ -12745,6 +12745,9 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 	inputTokens := 0
 	outputTokens := 0
 	cachedTokens := 0
+	reasoningTokens := 0
+	streamChunks := 0
+	finalFinishReason := ""
 	var lastError error
 	var fullResp openai.ChatCompletionResponse
 	var reasoningOutput string
@@ -12859,8 +12862,7 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 			// 3. Check for End of File (EOF) to know when the stream is finished
 			if errors.Is(err, io.EOF) {
-				// for debugging too
-				log.Printf("[INFO][%s] AI_QUERY_STREAM_DONE: chunks=%d content_len=%d total_tokens=%d", info.ExecutionId, iterations, len(contentOutput), totalTokens)
+				streamChunks = iterations
 				if info.Resp != nil && originalStreamEnabled {
 
 					info.Resp.Write([]byte("data: [DONE]\n\n"))
@@ -12918,6 +12920,10 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 
 				if response.Usage.PromptTokensDetails != nil && response.Usage.PromptTokensDetails.CachedTokens > 0 {
 					cachedTokens += response.Usage.PromptTokensDetails.CachedTokens
+				}
+
+				if response.Usage.CompletionTokensDetails != nil && response.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+					reasoningTokens += response.Usage.CompletionTokensDetails.ReasoningTokens
 				}
 			}
 
@@ -13071,7 +13077,7 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		if len(fullResp.Choices) > 0 {
 			// Normalize finish_reason: Gemini uses "MAX_TOKENS"/"SAFETY"/"RECITATION", OpenAI uses "length"/"content_filter"
 			finishReason = strings.ToLower(string(fullResp.Choices[0].FinishReason))
-			log.Printf("[INFO][%s] AI_QUERY: finish_reason=%q model=%s received_len=%d", info.ExecutionId, finishReason, currentModel, len(contentOutput))
+			finalFinishReason = finishReason
 
 			if finishReason == "length" || finishReason == "max_tokens" {
 				log.Printf("[ERROR][%s] AI_QUERY: LLM output was truncated due to token limit (finish_reason=%s, model=%s, max_completion_tokens=%d, received_len=%d)", info.ExecutionId, finishReason, currentModel, chatCompletion.MaxCompletionTokens, len(contentOutput))
@@ -13153,15 +13159,17 @@ func RunAiQuery(ctx context.Context, info AiCallInfo, systemMessage, userMessage
 		}
 	}
 
-	// Diagnostic: log output so we can detect truncation in prod.
-		isTruncated := len(contentOutput) > 0 && !strings.HasSuffix(strings.TrimSpace(contentOutput), "]")
+	log.Printf("[INFO][%s] AI_QUERY_DONE: model=%s finish_reason=%q input_tokens=%d output_tokens=%d cached_tokens=%d reasoning_tokens=%d total_tokens=%d chunks=%d output_len=%d",
+		info.ExecutionId, currentModel, finalFinishReason, inputTokens, outputTokens, cachedTokens, reasoningTokens, totalTokens, streamChunks, len(contentOutput))
+
+	if info.Caller == "aiAgentRunner" && len(contentOutput) > 0 && !strings.HasSuffix(strings.TrimSpace(contentOutput), "]") {
 		preview := contentOutput
 		if len(preview) > 200 {
 			preview = preview[:200] + "..."
 		}
-		
-		log.Printf("[INFO][%s] AI_QUERY_RESULT: model=%s output_len=%d truncated_json=%v preview=%q", info.ExecutionId, currentModel, len(contentOutput), isTruncated, preview)
-	
+		log.Printf("[WARNING][%s] AI_QUERY_TRUNCATED_JSON: model=%s finish_reason=%q output_len=%d preview=%q", info.ExecutionId, currentModel, finalFinishReason, len(contentOutput), preview)
+	}
+
 	return contentOutput, nil
 }
 
