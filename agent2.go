@@ -1875,10 +1875,10 @@ func isInsideJSONString(prefix string) bool {
 	return inString
 }
 
-func resolveSingleAgentRef(decisions []AgentDecision, expr string) (string, error) {
+func resolveSingleAgentRef(decisions []AgentDecision, expr string) (string, bool, error) {
 	cleaned := strings.TrimSpace(expr)
 	if len(cleaned) == 0 {
-		return "", fmt.Errorf("empty @ref{} expression")
+		return "", false, fmt.Errorf("empty @ref{} expression")
 	}
 
 	splitIdx := strings.IndexAny(cleaned, ".[")
@@ -1900,56 +1900,63 @@ func resolveSingleAgentRef(decisions []AgentDecision, expr string) (string, erro
 		}
 	}
 	if target == nil {
-		return "", fmt.Errorf("invalid @ref{%s}: decision id '%s' not found (available: %s)", cleaned, decisionId, strings.Join(availableIds, ", "))
+		return "", false, fmt.Errorf("invalid @ref{%s}: decision id '%s' not found (available: %s)", cleaned, decisionId, strings.Join(availableIds, ", "))
 	}
 
 	raw := target.RunDetails.RawResponse
 	if len(raw) == 0 {
 		status := strings.ToUpper(strings.TrimSpace(target.RunDetails.Status))
 		if status == "" || status == "RUNNING" || status == "WAITING" {
-			return "", fmt.Errorf("invalid @ref{%s}: decision '%s' has not completed yet (put dependent calls in the next step 'i', not in parallel)", cleaned, decisionId)
+			return "", false, fmt.Errorf("invalid @ref{%s}: decision '%s' has not completed yet (put dependent calls in the next step 'i', not in parallel)", cleaned, decisionId)
 		}
-		return "", nil
+		if len(pathExpr) > 0 {
+			return "", false, fmt.Errorf("invalid @ref{%s}: decision '%s' has an empty response (cannot resolve path %q)", cleaned, decisionId, pathExpr)
+		}
+		return "", false, nil
 	}
 
 	if len(pathExpr) == 0 {
-		return raw, nil
+		return raw, false, nil
 	}
 
-	parsed, err := parseDeepJSON([]byte(raw))
+	parsed, err := parseAgentJSON([]byte(raw))
 	if err != nil {
-		return "", fmt.Errorf("invalid @ref{%s}: decision '%s' response is not JSON (use @ref{%s} without a path)", cleaned, decisionId, decisionId)
+		return "", false, fmt.Errorf("invalid @ref{%s}: decision '%s' response is not JSON (use @ref{%s} without a path)", cleaned, decisionId, decisionId)
 	}
 	resolved, pathErr := resolveJSONPath(parsed, pathExpr)
 	if pathErr != nil {
-		return "", fmt.Errorf("invalid @ref{%s}: %w", cleaned, pathErr)
+		return "", false, fmt.Errorf("invalid @ref{%s}: %w", cleaned, pathErr)
 	}
 
 	switch v := resolved.(type) {
 	case string:
-		return v, nil
+		return v, false, nil
 	case nil:
-		return "null", nil
+		return "", true, nil
 	default:
-		b, marshalErr := json.Marshal(v)
+		encoded, marshalErr := marshalJSONNoEscape(v)
 		if marshalErr != nil {
-			return "", fmt.Errorf("invalid @ref{%s}: failed encoding value: %w", cleaned, marshalErr)
+			return "", false, fmt.Errorf("invalid @ref{%s}: failed encoding value: %w", cleaned, marshalErr)
 		}
-		return string(b), nil
+		return encoded, false, nil
 	}
 }
 
 // Replaces all @ref{<decision_id>.<path>} tokens in a single non-recursive pass so Shuffle $vars and nested refs inside resolved data are never touched.
-// When @ref{...} is embedded inside a quoted JSON string literal, inner quotes/newlines are JSON-escaped automatically.
-func resolveAgentRefString(decisions []AgentDecision, input string) (string, error) {
+// When @ref{...} is embedded inside a quoted JSON string literal, inner quotes/newlines are JSON-escaped automatically without HTML-escaping <, >, &.
+// In strict mode (bestEffort=false), all invalid refs are collected and returned as a combined error.
+// In best-effort mode (bestEffort=true), valid refs are still substituted while invalid ones stay untouched and errors are returned for logging.
+func resolveAgentRefStringWithMode(decisions []AgentDecision, input string, bestEffort bool) (string, error) {
 	if !strings.Contains(input, "@ref{") {
 		return input, nil
 	}
 
 	trimmed := strings.TrimSpace(input)
-	looksLikeJSON := strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
+	looksLikeJSON := (strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "{{") && !strings.HasPrefix(trimmed, "{%") && strings.HasSuffix(trimmed, "}")) ||
+		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]"))
 
 	var out strings.Builder
+	var refErrors []string
 	pos := 0
 	for pos < len(input) {
 		relStart := strings.Index(input[pos:], "@ref{")
@@ -1967,15 +1974,25 @@ func resolveAgentRefString(decisions []AgentDecision, input string) (string, err
 		}
 		end := start + 5 + relEnd
 
-		resolved, err := resolveSingleAgentRef(decisions, input[start+5:end])
+		resolved, isNull, err := resolveSingleAgentRef(decisions, input[start+5:end])
 		if err != nil {
-			return "", err
+			refErrors = append(refErrors, err.Error())
+			out.WriteString(input[start : end+1])
+			pos = end + 1
+			continue
 		}
 
 		isWholeValue := start == 0 && end+1 == len(input)
-		if !isWholeValue && looksLikeJSON && isInsideJSONString(input[:start]) {
-			if escapedBytes, marshalErr := json.Marshal(resolved); marshalErr == nil && len(escapedBytes) >= 2 {
-				resolved = string(escapedBytes[1 : len(escapedBytes)-1])
+		insideJSONStr := !isWholeValue && looksLikeJSON && isInsideJSONString(input[:start])
+		if isNull {
+			if !isWholeValue && looksLikeJSON && !insideJSONStr {
+				resolved = "null"
+			} else {
+				resolved = ""
+			}
+		} else if insideJSONStr {
+			if escaped, marshalErr := marshalJSONNoEscape(resolved); marshalErr == nil && len(escaped) >= 2 {
+				resolved = escaped[1 : len(escaped)-1]
 			}
 		}
 
@@ -1983,7 +2000,23 @@ func resolveAgentRefString(decisions []AgentDecision, input string) (string, err
 		pos = end + 1
 	}
 
+	if len(refErrors) > 0 {
+		combinedErr := errors.New(strings.Join(refErrors, "; "))
+		if bestEffort {
+			return out.String(), combinedErr
+		}
+		return "", combinedErr
+	}
+
 	return out.String(), nil
+}
+
+func resolveAgentRefString(decisions []AgentDecision, input string) (string, error) {
+	return resolveAgentRefStringWithMode(decisions, input, false)
+}
+
+func resolveAgentRefStringBestEffort(decisions []AgentDecision, input string) (string, error) {
+	return resolveAgentRefStringWithMode(decisions, input, true)
 }
 
 func resolveDecisionFieldReferences(decisions []AgentDecision, fields []Valuereplace) ([]Valuereplace, error) {
@@ -1991,16 +2024,46 @@ func resolveDecisionFieldReferences(decisions []AgentDecision, fields []Valuerep
 		return fields, nil
 	}
 	resolved := make([]Valuereplace, len(fields))
+	var fieldErrors []string
 	for i, field := range fields {
 		resolvedField := field
 		if strings.Contains(field.Value, "@ref{") {
 			newVal, err := resolveAgentRefString(decisions, field.Value)
 			if err != nil {
-				return nil, fmt.Errorf("field '%s': %w", field.Key, err)
+				fieldErrors = append(fieldErrors, fmt.Sprintf("field '%s': %v", field.Key, err))
+			} else {
+				resolvedField.Value = newVal
 			}
-			resolvedField.Value = newVal
 		}
 		resolved[i] = resolvedField
+	}
+	if len(fieldErrors) > 0 {
+		return nil, errors.New(strings.Join(fieldErrors, "; "))
+	}
+	return resolved, nil
+}
+
+func resolveDecisionFieldReferencesBestEffort(decisions []AgentDecision, fields []Valuereplace, maxResolvedLen int) ([]Valuereplace, error) {
+	if len(fields) == 0 {
+		return fields, nil
+	}
+	resolved := make([]Valuereplace, len(fields))
+	var fieldErrors []string
+	for i, field := range fields {
+		resolvedField := field
+		if strings.Contains(field.Value, "@ref{") {
+			newVal, err := resolveAgentRefStringBestEffort(decisions, field.Value)
+			if err != nil {
+				fieldErrors = append(fieldErrors, fmt.Sprintf("field '%s': %v", field.Key, err))
+			}
+			if maxResolvedLen <= 0 || len(newVal) <= maxResolvedLen {
+				resolvedField.Value = newVal
+			}
+		}
+		resolved[i] = resolvedField
+	}
+	if len(fieldErrors) > 0 {
+		return resolved, errors.New(strings.Join(fieldErrors, "; "))
 	}
 	return resolved, nil
 }
@@ -2647,10 +2710,10 @@ func notifyWorkflowStream(ctx context.Context, execution WorkflowExecution, agen
 func finishAgentRun(ctx context.Context, execution WorkflowExecution, startNode Action, agentOutput AgentOutput) (Action, error) {
 	nowMs := time.Now().UnixMilli()
 	if strings.Contains(agentOutput.Output, "@ref{") {
-		if resolvedOutput, refErr := resolveAgentRefString(agentOutput.Decisions, agentOutput.Output); refErr == nil {
-			agentOutput.Output = resolvedOutput
-		} else {
-			log.Printf("[WARNING][%s] AI Agent: Failed resolving @ref in finish output: %v", execution.ExecutionId, refErr)
+		resolvedOutput, refErr := resolveAgentRefStringBestEffort(agentOutput.Decisions, agentOutput.Output)
+		agentOutput.Output = resolvedOutput
+		if refErr != nil {
+			log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in finish output: %v", execution.ExecutionId, refErr)
 		}
 	}
 
@@ -2658,8 +2721,18 @@ func finishAgentRun(ctx context.Context, execution WorkflowExecution, startNode 
 	if len(agentOutput.Decisions) > 0 {
 		lastIdx := len(agentOutput.Decisions) - 1
 		if agentOutput.Decisions[lastIdx].Action == "finish" || agentOutput.Decisions[lastIdx].Category == "finish" {
-			if resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions[:lastIdx], agentOutput.Decisions[lastIdx].Fields); refErr == nil {
-				agentOutput.Decisions[lastIdx].Fields = resolvedFields
+			priorDecisions := agentOutput.Decisions[:lastIdx]
+			resolvedFields, fieldErr := resolveDecisionFieldReferencesBestEffort(priorDecisions, agentOutput.Decisions[lastIdx].Fields, 0)
+			agentOutput.Decisions[lastIdx].Fields = resolvedFields
+			if fieldErr != nil {
+				log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in finish fields: %v", execution.ExecutionId, fieldErr)
+			}
+			if strings.Contains(agentOutput.Decisions[lastIdx].Reason, "@ref{") {
+				resolvedReason, reasonErr := resolveAgentRefStringBestEffort(priorDecisions, agentOutput.Decisions[lastIdx].Reason)
+				agentOutput.Decisions[lastIdx].Reason = resolvedReason
+				if reasonErr != nil {
+					log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in finish reason: %v", execution.ExecutionId, reasonErr)
+				}
 			}
 		}
 	}
@@ -2816,6 +2889,9 @@ func sendUserWaitNotification(ctx context.Context, execution WorkflowExecution, 
 		questionText := decision.Reason
 		if len(decision.Fields) > 0 && len(decision.Fields[0].Value) > 0 {
 			questionText = decision.Fields[0].Value
+		}
+		if len([]rune(questionText)) > 200 {
+			questionText = truncateRunes(questionText, 200) + "..."
 		}
 		safeQuestion := strings.ReplaceAll(questionText, "'", "\\'")
 
@@ -2994,9 +3070,28 @@ func runAgentTools(ctx context.Context, execution WorkflowExecution, startNode A
 			decision.RunDetails.StartedAt = stepStartedAt
 
 			if requiresUserWait(decision) {
+				priorDecisions := agentOutput.Decisions[:decisionIndex]
 				if decision.Action == "ask" || decision.Action == "question" {
-					if resolvedFields, refErr := resolveDecisionFieldReferences(agentOutput.Decisions[:decisionIndex], decision.Fields); refErr == nil {
-						decision.Fields = resolvedFields
+					resolvedFields, refErr := resolveDecisionFieldReferencesBestEffort(priorDecisions, decision.Fields, 0)
+					decision.Fields = resolvedFields
+					if refErr != nil {
+						log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in ask fields: %v", execution.ExecutionId, refErr)
+					}
+				} else if decision.ApprovalRequired {
+					// Resolve small @ref values (<=1000 chars) so the approver sees real target IDs/IPs/names,
+					// while keeping huge payloads as lightweight @ref{...} until runTool executes after approval.
+					const maxApprovalInlineRefLen = 1000
+					resolvedFields, refErr := resolveDecisionFieldReferencesBestEffort(priorDecisions, decision.Fields, maxApprovalInlineRefLen)
+					decision.Fields = resolvedFields
+					if refErr != nil {
+						log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in approval fields: %v", execution.ExecutionId, refErr)
+					}
+				}
+				if strings.Contains(decision.Reason, "@ref{") {
+					resolvedReason, reasonErr := resolveAgentRefStringBestEffort(priorDecisions, decision.Reason)
+					decision.Reason = resolvedReason
+					if reasonErr != nil {
+						log.Printf("[WARNING][%s] AI Agent: Partial @ref resolution in waiting decision reason: %v", execution.ExecutionId, reasonErr)
 					}
 				}
 				decision.RunDetails.Status = "WAITING"
