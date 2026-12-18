@@ -1829,7 +1829,21 @@ func prepareHistoryContext(execution WorkflowExecution, decisions []AgentDecisio
 	lastFinishedIndex := -1
 	failureCount := 0
 	successCount := 0
+	type stepToolKey struct {
+		step int
+		tool string
+	}
+	stepSucceeded := make(map[stepToolKey]bool)
+	for _, decision := range decisions {
+		status := decision.RunDetails.Status
+		if status == "FINISHED" || status == "SUCCESS" || status == "IGNORED" {
+			toolActionKey := strings.ToLower(strings.TrimSpace(decision.Tool)) + ":" + strings.ToLower(strings.TrimSpace(decision.Action))
+			stepSucceeded[stepToolKey{step: decision.I, tool: toolActionKey}] = true
+		}
+	}
+
 	consecutiveFailuresByTool := make(map[string]int)
+	countedFailedStep := make(map[stepToolKey]bool)
 	cleanedDecisions := make([]AgentDecision, 0, len(decisions))
 
 	for _, decision := range decisions {
@@ -1840,11 +1854,20 @@ func prepareHistoryContext(execution WorkflowExecution, decisions []AgentDecisio
 		}
 
 		toolActionKey := strings.ToLower(strings.TrimSpace(promptDecision.Tool)) + ":" + strings.ToLower(strings.TrimSpace(promptDecision.Action))
+		stKey := stepToolKey{step: promptDecision.I, tool: toolActionKey}
 
 		if promptDecision.RunDetails.Status == "FAILURE" {
 			failureCount++
-			consecutiveFailuresByTool[toolActionKey]++
-			promptDecision.Runs = fmt.Sprintf("%d", consecutiveFailuresByTool[toolActionKey])
+			if stepSucceeded[stKey] {
+				consecutiveFailuresByTool[toolActionKey] = 0
+				promptDecision.Runs = "1"
+			} else {
+				if !countedFailedStep[stKey] {
+					consecutiveFailuresByTool[toolActionKey]++
+					countedFailedStep[stKey] = true
+				}
+				promptDecision.Runs = fmt.Sprintf("%d", consecutiveFailuresByTool[toolActionKey])
+			}
 		} else if promptDecision.RunDetails.Status == "FINISHED" || promptDecision.RunDetails.Status == "SUCCESS" {
 			successCount++
 			consecutiveFailuresByTool[toolActionKey] = 0
@@ -2817,6 +2840,7 @@ func runAgentTools(ctx context.Context, execution WorkflowExecution, startNode A
 		// Immutable snapshots for this parallel group so goroutines never race on stateMutex writes
 		stepExecSnapshot := execution
 		stepOutputSnapshot := agentOutput
+		stepOutputSnapshot.Decisions = append([]AgentDecision(nil), agentOutput.Decisions...)
 
 		for _, decisionIndex := range stepDecisionIndices {
 			currentDecision := agentOutput.Decisions[decisionIndex]
