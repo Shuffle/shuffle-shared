@@ -1740,6 +1740,7 @@ func getExecutionFileValue(ctx context.Context, workflowExecution WorkflowExecut
 			}
 		}
 
+		defer fileReader.Close()
 		data, err = ioutil.ReadAll(fileReader)
 		if err != nil {
 			return "", err
