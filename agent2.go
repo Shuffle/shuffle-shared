@@ -168,8 +168,6 @@ func getAgentMainSystemPrompt(enableQuestions bool) string {
 		"runs": "1", 
 		"delay": "0", // delay in SECONDS before executing the action. 
 		"approval_required": false, // true IF the action seems risky or destructive and requires user approval. Otherwise false.
-		"data_filter": "list", // for fetch list/search: "list" | "full"
-		"fields_needed": ["<List of fields>"], // use this when data_filter is "list": exact fields you need from each item
 		"reason": "Explain WHY.",
 		"fields": [
 		{ "key": "argument_name", "value": "literal_value" }
@@ -1882,28 +1880,6 @@ func prepareHistoryContext(execution WorkflowExecution, decisions []AgentDecisio
 		}
 
 		if len(promptDecision.RunDetails.RawResponse) > 0 {
-			if promptDecision.DataFilter == "list" && len(promptDecision.FieldsNeeded) > 0 {
-				promptDecision.RunDetails.RawResponse = stripHttpHeadersAndCookies(promptDecision.RunDetails.RawResponse)
-				originalBytesLen := len(promptDecision.RunDetails.RawResponse)
-				reducedBytes := ReduceAgentResponseData(
-					[]byte(promptDecision.RunDetails.RawResponse),
-					promptDecision.DataFilter,
-					promptDecision.FieldsNeeded,
-				)
-				promptDecision.RunDetails.RawResponse = string(reducedBytes)
-				if debug {
-					log.Printf("[DEBUG][%s] AI_AGENT_REDUCE: decision=%s tool=%s data_filter=%s fields=%v original_bytes=%d reduced_bytes=%d",
-						execution.ExecutionId,
-						promptDecision.RunDetails.Id,
-						promptDecision.Tool,
-						promptDecision.DataFilter,
-						promptDecision.FieldsNeeded,
-						originalBytesLen,
-						len(promptDecision.RunDetails.RawResponse),
-					)
-				}
-			}
-
 			if promptDecision.Action == "post_take_screenshot" {
 				cleanedResponse, extractedScreenshots := extractAndStripScreenshots(promptDecision.RunDetails.RawResponse)
 				promptDecision.RunDetails.RawResponse = cleanedResponse
