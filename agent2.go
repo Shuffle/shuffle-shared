@@ -1101,6 +1101,7 @@ const (
 	agentPreviewMaxStringLen   = 100
 	agentPreviewMinTruncateLen = 120
 	agentPreviewMaxDepth       = 50
+	agentPreviewMaxOutputBytes = 40000
 	agentInspectMaxOutputBytes = 24000
 	agentInspectDefaultLimit   = 25
 	agentInspectDefaultTextLen = 4000
@@ -1114,12 +1115,37 @@ func truncateRunes(text string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
+func parseAgentJSON(raw []byte) (interface{}, error) {
+	current := bytes.TrimSpace(raw)
+	for i := 0; i < 3; i++ {
+		if len(current) == 0 {
+			return nil, fmt.Errorf("empty JSON")
+		}
+		var data interface{}
+		dec := json.NewDecoder(bytes.NewReader(current))
+		dec.UseNumber()
+		if err := dec.Decode(&data); err != nil {
+			return nil, err
+		}
+		var trailing interface{}
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return nil, fmt.Errorf("trailing characters after JSON value")
+		}
+		if str, ok := data.(string); ok {
+			current = bytes.TrimSpace([]byte(str))
+			continue
+		}
+		return data, nil
+	}
+	return nil, fmt.Errorf("could not fully decode JSON")
+}
+
 func tryParseEmbeddedJSON(text string) (interface{}, bool) {
 	trimmed := strings.TrimSpace(text)
 	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return nil, false
 	}
-	parsed, err := parseDeepJSON([]byte(trimmed))
+	parsed, err := parseAgentJSON([]byte(trimmed))
 	if err != nil {
 		return nil, false
 	}
@@ -1257,7 +1283,7 @@ func buildAgentResponsePreview(decisionId string, rawResponse string) string {
 		return rawResponse
 	}
 
-	parsed, err := parseDeepJSON([]byte(rawResponse))
+	parsed, err := parseAgentJSON([]byte(rawResponse))
 	if err != nil {
 		return fmt.Sprintf("%s... (%d chars total — call inspect_result with id='%s' and optional search/offset/limit)",
 			truncateRunes(rawResponse, 300), len(rawResponse), decisionId)
@@ -1278,7 +1304,15 @@ func buildAgentResponsePreview(decisionId string, rawResponse string) string {
 				}
 			case "body":
 				if bodyTooLarge {
-					compact[k] = buildJSONPreviewNode(v, 0)
+					if bodyStr, isStr := v.(string); isStr {
+						if nested, ok := tryParseEmbeddedJSON(bodyStr); ok {
+							compact[k] = buildJSONPreviewNode(nested, 0)
+						} else {
+							compact[k] = fmt.Sprintf("%s... (%d chars)", truncateRunes(bodyStr, 300), len([]rune(bodyStr)))
+						}
+					} else {
+						compact[k] = buildJSONPreviewNode(v, 0)
+					}
 				} else {
 					compact[k] = v
 				}
@@ -1296,7 +1330,14 @@ func buildAgentResponsePreview(decisionId string, rawResponse string) string {
 		}
 
 		stubBytes, marshalErr := json.Marshal(compact)
-		if marshalErr != nil || len(stubBytes) >= len(rawResponse) {
+		if marshalErr != nil {
+			return rawResponse
+		}
+		if len(stubBytes) > agentPreviewMaxOutputBytes {
+			return fmt.Sprintf("%s... (preview capped from %d bytes — call inspect_result with id='%s' and narrow path/search/fields)",
+				truncateRunes(string(stubBytes), agentPreviewMaxOutputBytes), len(rawResponse), decisionId)
+		}
+		if len(stubBytes) >= len(rawResponse) {
 			return rawResponse
 		}
 		return string(stubBytes)
@@ -1310,25 +1351,178 @@ func buildAgentResponsePreview(decisionId string, rawResponse string) string {
 	}
 
 	stubBytes, marshalErr := json.Marshal(envelope)
-	if marshalErr != nil || len(stubBytes) >= len(rawResponse) {
+	if marshalErr != nil {
+		return rawResponse
+	}
+	if len(stubBytes) > agentPreviewMaxOutputBytes {
+		return fmt.Sprintf("%s... (preview capped from %d bytes — call inspect_result with id='%s' and narrow path/search/fields)",
+			truncateRunes(string(stubBytes), agentPreviewMaxOutputBytes), len(rawResponse), decisionId)
+	}
+	if len(stubBytes) >= len(rawResponse) {
 		return rawResponse
 	}
 	return string(stubBytes)
 }
 
+type jsonPathBracketStep struct {
+	isKey bool
+	key   string
+	index int
+}
+
+func splitJSONPathSegments(path string) []string {
+	segments := []string{}
+	var cur strings.Builder
+	var quote byte
+	inBracket := false
+	for i := 0; i < len(path); i++ {
+		ch := path[i]
+		if quote != 0 {
+			cur.WriteByte(ch)
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '[' {
+			inBracket = true
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ']' {
+			inBracket = false
+			cur.WriteByte(ch)
+			continue
+		}
+		if inBracket && (ch == '"' || ch == '\'') {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '.' && !inBracket {
+			segments = append(segments, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	segments = append(segments, cur.String())
+	return segments
+}
+
+func parseBracketSteps(rest string, seg string) ([]jsonPathBracketStep, error) {
+	steps := []jsonPathBracketStep{}
+	for len(rest) > 0 {
+		if rest[0] != '[' {
+			return nil, fmt.Errorf("invalid path segment %q", seg)
+		}
+		closePos := -1
+		var quote byte
+		for i := 1; i < len(rest); i++ {
+			ch := rest[i]
+			if quote != 0 {
+				if ch == quote {
+					quote = 0
+				}
+				continue
+			}
+			if ch == '"' || ch == '\'' {
+				quote = ch
+				continue
+			}
+			if ch == ']' {
+				closePos = i
+				break
+			}
+		}
+		if closePos < 0 {
+			return nil, fmt.Errorf("unclosed '[' in path segment %q", seg)
+		}
+		inner := strings.TrimSpace(rest[1:closePos])
+		if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
+			steps = append(steps, jsonPathBracketStep{isKey: true, key: inner[1 : len(inner)-1]})
+		} else {
+			idx, convErr := strconv.Atoi(inner)
+			if convErr != nil || idx < 0 {
+				return nil, fmt.Errorf("invalid array index in path segment %q", seg)
+			}
+			steps = append(steps, jsonPathBracketStep{isKey: false, index: idx})
+		}
+		rest = rest[closePos+1:]
+	}
+	return steps, nil
+}
+
+func lookupMapKey(obj map[string]interface{}, key string) (interface{}, bool) {
+	if val, exactFound := obj[key]; exactFound {
+		return val, true
+	}
+	for k, v := range obj {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func applyBracketSteps(current interface{}, steps []jsonPathBracketStep, seg string) (interface{}, error) {
+	for _, step := range steps {
+		if strVal, isStr := current.(string); isStr {
+			if nested, ok := tryParseEmbeddedJSON(strVal); ok {
+				current = nested
+			}
+		}
+		if step.isKey {
+			obj, ok := current.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("cannot read key %q on non-object at segment %q", step.key, seg)
+			}
+			val, found := lookupMapKey(obj, step.key)
+			if !found {
+				return nil, fmt.Errorf("key %q not found (available keys: %s)", step.key, strings.Join(sortedMapKeys(obj), ", "))
+			}
+			current = val
+		} else {
+			arr, ok := current.([]interface{})
+			if !ok {
+				return nil, fmt.Errorf("cannot index [%d] on non-array at segment %q", step.index, seg)
+			}
+			if step.index >= len(arr) {
+				return nil, fmt.Errorf("index [%d] out of range (array length %d)", step.index, len(arr))
+			}
+			current = arr[step.index]
+		}
+	}
+	return current, nil
+}
+
 func resolveJSONPath(root interface{}, rawPath string) (interface{}, error) {
 	cleaned := strings.TrimSpace(rawPath)
-	cleaned = strings.TrimPrefix(cleaned, "$.")
-	cleaned = strings.TrimPrefix(cleaned, "$")
-	cleaned = strings.TrimPrefix(cleaned, "preview.")
+	if cleaned == "$" {
+		cleaned = ""
+	} else if strings.HasPrefix(cleaned, "$.") {
+		cleaned = cleaned[2:]
+	} else if strings.HasPrefix(cleaned, "$[") {
+		cleaned = cleaned[1:]
+	}
+	if strings.HasPrefix(cleaned, "preview.") {
+		hasPreviewKey := false
+		if rootObj, isObj := root.(map[string]interface{}); isObj {
+			_, hasPreviewKey = lookupMapKey(rootObj, "preview")
+		}
+		if !hasPreviewKey {
+			cleaned = strings.TrimPrefix(cleaned, "preview.")
+		}
+	}
 	cleaned = strings.TrimPrefix(cleaned, ".")
 	if len(cleaned) == 0 {
 		return root, nil
 	}
 
 	current := root
-	segments := strings.Split(cleaned, ".")
-	for segIdx, seg := range segments {
+	segments := splitJSONPathSegments(cleaned)
+	for segIdx := 0; segIdx < len(segments); segIdx++ {
+		seg := segments[segIdx]
 		if len(seg) == 0 {
 			continue
 		}
@@ -1338,38 +1532,54 @@ func resolveJSONPath(root interface{}, rawPath string) (interface{}, error) {
 			}
 		}
 
+		// Match literal dotted keys (e.g. SIEM "host.name", "host.ip[0]", "user.info.email") from longest prefix down
 		if obj, isObj := current.(map[string]interface{}); isObj && segIdx < len(segments)-1 {
-			remaining := strings.Join(segments[segIdx:], ".")
-			if val, exactFound := obj[remaining]; exactFound {
-				return val, nil
-			}
-			for k, v := range obj {
-				if strings.EqualFold(k, remaining) {
-					return v, nil
+			matchedDotted := false
+			for end := len(segments); end >= segIdx+2; end-- {
+				lastSeg := segments[end-1]
+				lastKeyPart := lastSeg
+				bracketSuffix := ""
+				if bPos := strings.Index(lastSeg, "["); bPos >= 0 {
+					lastKeyPart = lastSeg[:bPos]
+					bracketSuffix = lastSeg[bPos:]
 				}
+				candidateParts := make([]string, 0, end-segIdx)
+				candidateParts = append(candidateParts, segments[segIdx:end-1]...)
+				candidateParts = append(candidateParts, lastKeyPart)
+				candidate := strings.Join(candidateParts, ".")
+
+				if val, found := lookupMapKey(obj, candidate); found {
+					current = val
+					if len(bracketSuffix) > 0 {
+						steps, stepErr := parseBracketSteps(bracketSuffix, lastSeg)
+						if stepErr != nil {
+							return nil, stepErr
+						}
+						nextVal, applyErr := applyBracketSteps(current, steps, lastSeg)
+						if applyErr != nil {
+							return nil, applyErr
+						}
+						current = nextVal
+					}
+					segIdx = end - 1
+					matchedDotted = true
+					break
+				}
+			}
+			if matchedDotted {
+				continue
 			}
 		}
 
 		keyPart := seg
-		indices := []int{}
+		var steps []jsonPathBracketStep
 		if bracketPos := strings.Index(seg, "["); bracketPos >= 0 {
 			keyPart = seg[:bracketPos]
-			rest := seg[bracketPos:]
-			for len(rest) > 0 {
-				if rest[0] != '[' {
-					return nil, fmt.Errorf("invalid path segment %q", seg)
-				}
-				closePos := strings.Index(rest, "]")
-				if closePos < 0 {
-					return nil, fmt.Errorf("unclosed '[' in path segment %q", seg)
-				}
-				idx, convErr := strconv.Atoi(strings.TrimSpace(rest[1:closePos]))
-				if convErr != nil || idx < 0 {
-					return nil, fmt.Errorf("invalid array index in path segment %q", seg)
-				}
-				indices = append(indices, idx)
-				rest = rest[closePos+1:]
+			parsedSteps, stepErr := parseBracketSteps(seg[bracketPos:], seg)
+			if stepErr != nil {
+				return nil, stepErr
 			}
+			steps = parsedSteps
 		}
 
 		if len(keyPart) > 0 {
@@ -1377,37 +1587,19 @@ func resolveJSONPath(root interface{}, rawPath string) (interface{}, error) {
 			if !ok {
 				return nil, fmt.Errorf("cannot read key %q on non-object at segment %q", keyPart, seg)
 			}
-			val, exactFound := obj[keyPart]
-			if !exactFound {
-				matched := false
-				for k, v := range obj {
-					if strings.EqualFold(k, keyPart) {
-						val = v
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					return nil, fmt.Errorf("key %q not found (available keys: %s)", keyPart, strings.Join(sortedMapKeys(obj), ", "))
-				}
+			val, found := lookupMapKey(obj, keyPart)
+			if !found {
+				return nil, fmt.Errorf("key %q not found (available keys: %s)", keyPart, strings.Join(sortedMapKeys(obj), ", "))
 			}
 			current = val
 		}
 
-		for _, idx := range indices {
-			if strVal, isStr := current.(string); isStr {
-				if nested, ok := tryParseEmbeddedJSON(strVal); ok {
-					current = nested
-				}
+		if len(steps) > 0 {
+			nextVal, applyErr := applyBracketSteps(current, steps, seg)
+			if applyErr != nil {
+				return nil, applyErr
 			}
-			arr, ok := current.([]interface{})
-			if !ok {
-				return nil, fmt.Errorf("cannot index [%d] on non-array at segment %q", idx, seg)
-			}
-			if idx >= len(arr) {
-				return nil, fmt.Errorf("index [%d] out of range (array length %d)", idx, len(arr))
-			}
-			current = arr[idx]
+			current = nextVal
 		}
 	}
 
@@ -1430,8 +1622,10 @@ func sliceTextForInspect(text string, searchParam string, offset int, limit int,
 	}
 
 	textLimit := limit
-	if textLimit <= 0 || textLimit > agentInspectMaxOutputBytes {
+	if textLimit <= 0 {
 		textLimit = agentInspectDefaultTextLen
+	} else if textLimit > agentInspectMaxOutputBytes {
+		textLimit = agentInspectMaxOutputBytes
 	}
 	runes := []rune(text)
 	start := offset
@@ -1473,6 +1667,16 @@ func parseInspectFieldList(raw string) []string {
 	return out
 }
 
+func marshalJSONNoEscape(v interface{}) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
 func filterJSONArraysBySearch(node interface{}, searchLower string) interface{} {
 	switch v := node.(type) {
 	case map[string]interface{}:
@@ -1484,8 +1688,8 @@ func filterJSONArraysBySearch(node interface{}, searchLower string) interface{} 
 	case []interface{}:
 		matched := make([]interface{}, 0)
 		for _, item := range v {
-			itemBytes, err := json.Marshal(item)
-			if err == nil && strings.Contains(strings.ToLower(string(itemBytes)), searchLower) {
+			itemStr, err := marshalJSONNoEscape(item)
+			if err == nil && strings.Contains(strings.ToLower(itemStr), searchLower) {
 				matched = append(matched, item)
 			}
 		}
@@ -1523,7 +1727,7 @@ func sliceJSONArrays(node interface{}, offset int, limit int) interface{} {
 		}
 		sliced := make([]interface{}, 0, (end-start)+1)
 		for i := start; i < end; i++ {
-			sliced = append(sliced, sliceJSONArrays(v[i], 0, limit))
+			sliced = append(sliced, v[i])
 		}
 		if end < total {
 			sliced = append(sliced, fmt.Sprintf("... (showing items %d..%d of %d; pass offset=%d for next page)", start, end, total, end))
@@ -1588,7 +1792,7 @@ func executeInspectResult(decisions []AgentDecision, fields []Valuereplace) (str
 		return "Decision has an empty raw_response.", nil
 	}
 
-	parsed, err := parseDeepJSON([]byte(raw))
+	parsed, err := parseAgentJSON([]byte(raw))
 	if err != nil {
 		return sliceTextForInspect(raw, searchParam, offset, limit, targetId), nil
 	}
@@ -1610,7 +1814,7 @@ func executeInspectResult(decisions []AgentDecision, fields []Valuereplace) (str
 	}
 
 	if strVal, isStr := data.(string); isStr {
-		if nested, ok := tryParseEmbeddedJSON(strVal); ok && (len(fieldsParam) > 0 || len(searchParam) > 0) {
+		if nested, ok := tryParseEmbeddedJSON(strVal); ok {
 			data = nested
 		} else {
 			return sliceTextForInspect(strVal, searchParam, offset, limit, targetId), nil
